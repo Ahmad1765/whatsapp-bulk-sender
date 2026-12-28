@@ -1,0 +1,27 @@
+{
+  "name": "whatsapp-bulk-sender",
+  "version": "1.7.0",
+  "private": true,
+  "type": "module",
+  "description": "Sends a WhatsApp message to many people, one by one, from the phone's own contacts or a CSV",
+  "repository": "github:Ahmad1765/whatsapp-bulk-sender",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test --test-force-exit --test-concurrency=1 --test-timeout=60000 test/*.test.js",
+    "pack": "tar -czf poster.tgz server.js package.json package-lock.json public",
+    "apk": "node android/build.mjs",
+    "check:login": "node test/check-login.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "baileys": "7.3.1",
+    "pino": "9.6.0",
+    "qrcode": "1.5.4"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.1"
+  }
+}

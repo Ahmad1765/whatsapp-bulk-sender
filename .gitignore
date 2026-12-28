@@ -1,0 +1,24 @@
+node_modules/
+# WhatsApp login for the linked number. Anyone with these files can use the number.
+auth/
+# Local state and the access key
+data/
+
+# The package made by npm run pack, for the server
+poster.tgz
+
+# Android: downloaded or built. signing/ must be kept safe, but never shared.
+*.apk
+android/libnode/
+android/signing/
+android/app/build/
+android/app/.cxx/
+android/build/
+android/.gradle/
+android/app/src/main/assets/
+
+# Keys, wherever they end up
+*.jks
+*.keystore
+signing.properties
+.env
