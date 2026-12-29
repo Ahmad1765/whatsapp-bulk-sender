@@ -33,9 +33,10 @@ let nextPort = 20000 + Math.floor(Math.random() * 15000)
 
 // copyFrom: start on a copy of another server's saved data, like the laptop being switched back on
 // loggedIn: the bot's login is saved, so the server reconnects by itself (copyFrom implies it)
+// creds, backup: what creds.json holds, and the library's copy of it from before the last save
 // env: settings the server is started with, as on the cloud server (HOST and so on)
 // newInstall: no access key yet, so the server makes its own, as on a brand-new server
-export async function startServer ({ copyFrom, loggedIn, creds = { account: {} }, env = {}, newInstall = false } = {}) {
+export async function startServer ({ copyFrom, loggedIn, creds = { account: {} }, backup, env = {}, newInstall = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'sender-test-'))
   await cp(join(ROOT, 'server.js'), join(dir, 'server.js'))
   await cp(join(ROOT, 'public'), join(dir, 'public'), { recursive: true })
@@ -48,16 +49,20 @@ export async function startServer ({ copyFrom, loggedIn, creds = { account: {} }
   }
   if (copyFrom || loggedIn) {
     await mkdir(join(dir, 'auth'))
-    await writeFile(join(dir, 'auth', 'creds.json'), JSON.stringify(creds))
+    await writeFile(join(dir, 'auth', 'creds.json'), typeof creds === 'string' ? creds : JSON.stringify(creds))
+    if (backup) await writeFile(join(dir, 'auth', 'creds.json.bak'), JSON.stringify(backup))
   }
   const port = nextPort++
   const socketsBefore = fake.sockets.length
   process.env.PORT = String(port)
+  process.env.BULK_QUIET_HOURS = env.BULK_QUIET_HOURS ?? 'off' // the tests also run at night
   fake.pairing = null
   fake.send = null
   fake.notOnWhatsApp = []
+  Object.assign(fake, { otherJid: {}, checks: [], check: null, tokens: {}, numbers: {} })
   fake.lock = { isActive: false }
   fake.quota = { total_quota: -1 }
+  fake.latest = [2, 3000, 999]
   // The server reads its settings when it starts, so they are set only while it loads
   const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]))
   Object.assign(process.env, env)

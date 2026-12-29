@@ -3,7 +3,7 @@ import { test, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { fake, jid, pause, startServer, reconnect, linkedServer } from './helpers.js'
+import { fake, ME, jid, pause, startServer, reconnect, linkedServer } from './helpers.js'
 
 const realNow = Date.now
 let skew = 0
@@ -60,8 +60,8 @@ test('refused: no agreement, no messages, an empty file, or a second send while 
 })
 
 test('it waits between messages, and stops for the day at the daily limit', async () => {
-  const noon = new Date(Date.now()); noon.setHours(36, 0, 0, 0) // tomorrow noon, so the test never crosses midnight halfway
-  skew += noon - Date.now()
+  const late = new Date(Date.now()); late.setHours(23, 50, 0, 0) // so midnight comes 10 minutes after the start
+  skew += late - Date.now() + 24 * 3600 * 1000
   const srv = await bulkServer({ BULK_GAP_SECONDS: '60', BULK_PER_DAY: '2' })
   await srv.start(`${A},x\n${B},x\n${C},x`)
   await srv.until('the first', (st) => st.bulk.sent === 1)
@@ -73,6 +73,12 @@ test('it waits between messages, and stops for the day at the daily limit', asyn
   forward(61)
   await pause(1500)
   assert.equal(fake.sent.length, 2, 'the daily limit holds')
+  forward(30 * 60)
+  await pause(1500)
+  assert.equal(fake.sent.length, 2, 'and midnight does not give a second full limit within the hour')
+  const { bulk } = await srv.state()
+  const wait = (bulk.resumesAt - Date.now()) / 3600000
+  assert.ok(wait > 23 && wait < 24, 'the screens know when it carries on: ' + wait)
   forward(24 * 3600)
   await srv.until('the rest the next day', (st) => st.bulk.status === 'done')
   assert.equal(fake.sent.length, 3)
@@ -223,6 +229,7 @@ test('delivered and read are counted from what WhatsApp reports', async () => {
 // ---------- the automatic speed ----------
 
 const AUTO = { BULK_GAP_SECONDS: '', BULK_PER_DAY: '' } // as installed, with nothing set
+const YESTERDAY = () => Date.now() - 25 * 3600 * 1000
 const many = (n) => Array.from({ length: n }, (_, i) => String(923100000000 + i))
 // Starts from a saved day, as if all of this happened before
 async function onDay (first, day, rows, extra = {}) {
@@ -239,28 +246,28 @@ async function onDay (first, day, rows, extra = {}) {
   return srv
 }
 
-test('automatic: starts at 100, doubles after a good full day, halves after a bad one, stays between 50 and 1,000', async () => {
+test('automatic: starts at 250, doubles after a good full day, halves after a bad one, stays between 50 and 2,500', async () => {
   const first = await bulkServer(AUTO)
   const { pace } = await first.state()
-  assert.deepEqual([pace.auto, pace.gap, pace.perDay, pace.leftToday], [true, 10, 100, 100])
-  const good = { day: 'yesterday', limit: 100, count: 100, delivered: 90, stops: 1, trouble: false }
+  assert.deepEqual([pace.auto, pace.gap, pace.perDay, pace.leftToday], [true, 10, 250, 250])
+  const good = { since: YESTERDAY(), limit: 100, count: 100, delivered: 90, stops: 1, trouble: false }
   for (const [what, day, want] of [
-    ['a good day', good, 200], ['at the top', { ...good, limit: 1000, count: 1000, delivered: 950 }, 1000],
+    ['a good day', good, 200], ['at the top', { ...good, limit: 2500, count: 2500, delivered: 2400 }, 2500],
     ['a small send proves nothing', { ...good, count: 10, delivered: 10, stops: 0 }, 100], ['no sends', { ...good, count: 0, delivered: 0, stops: 0 }, 100],
     ['many do not arrive', { ...good, delivered: 40 }, 50], ['people reply STOP', { ...good, stops: 5 }, 50],
     ['WhatsApp slowed it down', { ...good, trouble: true, limit: 400 }, 200], ['never under 50', { ...good, trouble: true, limit: 50 }, 50]
   ]) assert.equal((await (await onDay(first, day, [{ phone: A, text: 'x', status: 'sent', at: 1 }])).state()).pace.perDay, want, what)
 })
 
-test('another account starts at 100 again; the same one keeps its limit', async () => {
+test('another account starts at 250 again; the same one keeps its limit', async () => {
   const first = await bulkServer(AUTO)
-  const srv = await onDay(first, { day: new Date(Date.now()).toDateString(), limit: 800, count: 20 }, [{ phone: A, text: 'x', status: 'sent', at: 1 }])
+  const srv = await onDay(first, { since: Date.now() - 3600 * 1000, limit: 800, count: 20 }, [{ phone: A, text: 'x', status: 'sent', at: 1 }])
   assert.equal((await srv.state()).pace.leftToday, 780)
   await srv.api('/api/unlink', {})
   await srv.api('/api/link', { phone: '923009998888' })
   fake.sockets.at(-1).open('923009998888:1@s.whatsapp.net')
   await srv.until('logged in', (st) => st.wa.connection === 'open')
-  assert.equal((await srv.state()).pace.leftToday, 100)
+  assert.equal((await srv.state()).pace.leftToday, 250)
 })
 
 test('people who have written to him get it first', async () => {
@@ -276,7 +283,7 @@ test('people who have written to him get it first', async () => {
 test('it stops by itself when people reply STOP or messages stop arriving, and Resume carries on', async () => {
   const first = await bulkServer(AUTO)
   const hourAgo = Date.now() - 3600 * 1000
-  const day = { day: new Date(Date.now()).toDateString(), limit: 1000, count: 40 }
+  const day = { since: hourAgo, limit: 1000, count: 40 }
   const sent = (ack) => many(40).map((phone) => ({ phone, text: 'x', status: 'sent', at: hourAgo, ack }))
   const next = { phone: A, text: 'x', status: 'waiting' }
 
@@ -298,16 +305,16 @@ test('it stops by itself when people reply STOP or messages stop arriving, and R
 
 test('new people have their own small limit, and people who wrote before still go', async () => {
   const first = await bulkServer(AUTO)
-  const today = new Date(Date.now()).toDateString()
+  const since = Date.now() - 3600 * 1000
   const rows = [A, B, C].map((phone) => ({ phone, text: 'x', status: 'waiting' }))
-  let srv = await onDay(first, { day: today, freshLimit: 20, fresh: 20, count: 20 }, rows, { known: [C] })
+  let srv = await onDay(first, { since, freshLimit: 20, fresh: 20, count: 20 }, rows, { known: [C] })
   await srv.until('the known one', (st) => st.bulk.sent === 1)
   forward(11)
   await pause(1500)
   assert.deepEqual(fake.sent.map((m) => m.jid), [jid(C)], 'the new people wait for tomorrow')
   assert.equal((await srv.state()).bulk.leftToday, 0)
 
-  const good = { day: 'yesterday', count: 20, fresh: 20, delivered: 18, stops: 0, trouble: false }
+  const good = { since: YESTERDAY(), count: 20, fresh: 20, delivered: 18, stops: 0, trouble: false }
   for (const [day, want] of [[{ ...good, freshLimit: 20 }, 30], [{ ...good, freshLimit: 50, count: 50, fresh: 50, delivered: 45 }, 50], [{ ...good, freshLimit: 20, trouble: true }, 10]]) {
     srv = await onDay(first, day, [{ phone: A, text: 'x', status: 'sent', at: 1 }])
     assert.equal((await srv.state()).pace.freshPerDay, want)
@@ -352,4 +359,309 @@ test('the wait and the daily limit can be changed to a listed value, and are kep
   const again = await startServer({ copyFrom: srv.dir })
   const { pace } = await again.state()
   assert.deepEqual([pace.gap, pace.perDay], [60, 50])
+})
+
+// ---------- who gets it: numbers not on WhatsApp first out, then people who wrote, then new people ----------
+
+const list = (phones) => phones.map((p) => p + ',x').join('\n')
+
+test('all numbers are checked together before the first message, and the ones not on WhatsApp are taken out', async () => {
+  const srv = await bulkServer()
+  const all = many(60)
+  fake.notOnWhatsApp = all.filter((_, i) => i % 3 === 0)
+  let checkedBefore
+  fake.send = async () => { checkedBefore ??= fake.checks.flat().length }
+  await srv.start(list(all))
+  let s = await srv.until('checking', (st) => st.bulk.checking)
+  assert.equal(s.bulk.sent, 0)
+  forward(5)
+  s = await srv.until('the first message', (st) => st.bulk.sent >= 1)
+  assert.equal(checkedBefore, 60, 'nothing goes out before every number is checked')
+  assert.deepEqual(fake.checks.map((c) => c.length), [50, 10], 'in groups, not one by one')
+  assert.deepEqual([s.bulk.invalid, s.bulk.checking], [20, 0])
+  assert.ok(s.bulk.recent.every((r) => r.status !== 'invalid'), 'and they do not fill the list of who just got it')
+  await srv.api('/api/bulk/stop', {})
+})
+
+test('a number WhatsApp writes in another way is not taken for one without WhatsApp, and its STOP counts', async () => {
+  const srv = await bulkServer()
+  const [asked, own] = ['5511987654321', '551187654321']
+  fake.otherJid = { [asked]: own }
+  await srv.start(list([A, asked, B]))
+  await srv.until('A checked', (st) => st.bulk.checking < 3)
+  forward(5); await pause(1200); forward(5)
+  await srv.until('done', (st) => st.bulk.status === 'done')
+  assert.deepEqual(fake.sent.map((m) => m.jid).sort(), [jid(A), jid(B), jid(own)].sort())
+  srv.sock.ev.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: jid(own) }, message: { conversation: 'STOP' } }] })
+  await pause(200)
+  fake.sent = []
+  await srv.start(list([asked]))
+  await srv.until('done', (st) => st.bulk.status === 'done')
+  assert.equal(fake.sent.length, 0)
+})
+
+test('who wrote before is found in every form WhatsApp gives it, and one broken chat does not lose the rest', async () => {
+  const people = many(6)
+  const srv = await bulkServer(AUTO)
+  fake.numbers = { '1@lid': jid(people[1]), '9@lid': new Error('broken') }
+  srv.sock.ev.emit('messaging-history.set', {
+    contacts: [],
+    chats: [
+      { id: '2@lid', pnJid: jid(people[2]) }, // the number is only beside the chat
+      { id: jid(people[3]), tcToken: Buffer.from('t') }, // no message left, but WhatsApp's own mark that this chat is not new
+      { id: jid(people[5]) } // he wrote, they never answered
+    ],
+    messages: [
+      { key: { remoteJid: '9@lid' } }, { key: { remoteJid: jid(people[0]) } }, { key: { remoteJid: '1@lid' } }, { key: { remoteJid: '2@lid' } },
+      { key: { remoteJid: jid(people[5]), fromMe: true } }, { key: { remoteJid: jid(people[5]) }, messageStubType: 1 } // "messages are encrypted", not from a person
+    ]
+  })
+  await pause(300)
+  const { body } = await srv.api('/api/bulk/check', { phones: people, message: 'x' })
+  assert.equal(body.fresh, 2, 'only the one who never answered and the one nobody knows')
+})
+
+test('an account that was logged in before this version: who wrote is read from the saved login', async () => {
+  const first = await bulkServer(AUTO)
+  await first.api('/api/bulk/stop', {})
+  await pause(300)
+  const srv = await startServer({ copyFrom: first.dir, env: AUTO })
+  fake.tokens = { [jid(A)]: { token: Buffer.from('t') }, '5@lid': { token: Buffer.from('t') }, [jid(C)]: { token: Buffer.alloc(0), senderTimestamp: 1 } } // C: only he wrote
+  fake.numbers = { '5@lid': jid(B) }
+  await reconnect(srv)
+  await pause(300)
+  assert.equal((await srv.api('/api/bulk/check', { phones: [A, B, C], message: 'x' })).body.fresh, 1)
+})
+
+test('100 to people who wrote and 20 to new people, then it stops until the next day; an answer moves someone to the front', async () => {
+  const first = await bulkServer(AUTO)
+  const [wrote, wrote2, fresh, fresh2] = many(4)
+  const rows = [wrote, wrote2, fresh, fresh2].map((phone) => ({ phone, text: 'x', status: 'waiting' }))
+  const srv = await onDay(first, { since: Date.now() - 1000, limit: 100, freshLimit: 20, count: 118, fresh: 19 }, rows, { known: [wrote, wrote2] })
+  await srv.until('the last known one', (st) => st.bulk.sent === 1)
+  forward(11)
+  await srv.until('the last new one', (st) => st.bulk.sent === 2)
+  for (let i = 0; i < 3; i++) { forward(3600); await pause(1100) }
+  assert.deepEqual(fake.sent.map((m) => m.jid), [jid(wrote), jid(fresh)], '120, and nothing after it')
+  assert.equal((await srv.state()).bulk.leftToday, 0)
+  fake.sockets.at(-1).ev.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: jid(fresh2) }, message: { conversation: 'Hello' } }] })
+  await srv.api('/api/bulk/stop', {})
+  await srv.api('/api/bulk/start', { csv: list([wrote]), agreed: true })
+  await pause(1500)
+  assert.equal(fake.sent.length, 2, 'a new send does not get around it')
+  await srv.api('/api/bulk/stop', {})
+})
+
+test('logging in to another account and back does not give the first one a new day', async () => {
+  const srv = await bulkServer({ BULK_GAP_SECONDS: '0', BULK_PER_DAY: '1' })
+  await srv.start(list([A]))
+  await srv.until('done', (st) => st.bulk?.status === 'done')
+  for (const [me, left] of [['923009998888', 1], [ME, 0]]) {
+    await srv.api('/api/unlink', {})
+    await srv.api('/api/link', { phone: me })
+    fake.sockets.at(-1).open(me + ':1@s.whatsapp.net')
+    assert.equal((await srv.until('logged in', (st) => st.wa.connection === 'open')).pace.leftToday, left)
+  }
+})
+
+test('WhatsApp allows no more new chats today: it asks again the next day instead of waiting forever', async () => {
+  const srv = await bulkServer(AUTO)
+  srv.sock.ev.emit('message-capping.update', { total_quota: 5, used_quota: 5 })
+  await srv.start(list([A]))
+  await srv.until('the limit', (st) => st.bulk.resumesAt)
+  await pause(1500)
+  assert.equal(fake.sent.length, 0)
+  fake.quota = { total_quota: 5, used_quota: 0 }
+  forward(24 * 3600 + 5)
+  await srv.until('done', (st) => st.bulk.status === 'done')
+})
+
+test('the limit doubles on the same day once the last ones arrived well and had 10 minutes to answer, up to 2,500', async () => {
+  const first = await bulkServer(AUTO)
+  const rows = many(3).map((phone) => ({ phone, text: 'x', status: 'waiting', jid: jid(phone) }))
+  const day = { limit: 100, count: 99, delivered: 85, stops: 1, trouble: false }
+  let srv
+  const go = async (more = {}) => {
+    await srv?.api('/api/bulk/stop', {}) // they share the outbox
+    const next = await onDay(first, { since: Date.now() - 1000, ...day, ...more }, rows, { known: many(3), lastAt: 0 })
+    await next.until('the last of this step', (st) => st.bulk.sent === 1)
+    return next
+  }
+  srv = await go()
+  forward(60); await pause(1500)
+  let s = await srv.state()
+  assert.deepEqual([s.pace.perDay, fake.sent.length], [100, 1], 'not before people could answer')
+  assert.deepEqual(s.bulk.proof, { arrived: 85, needed: 80 })
+  assert.equal(s.bulk.leftToday, 1, 'the phone stays awake for it')
+  forward(600)
+  s = await srv.until('the next step', (st) => st.bulk.sent === 2)
+  assert.deepEqual([s.pace.perDay, s.bulk.proof], [200, null])
+
+  for (const [what, bad] of [['too few arrived', { delivered: 60 }], ['too many STOPs', { stops: 3 }], ['WhatsApp warned', { trouble: true }]]) {
+    srv = await go(bad)
+    forward(660); await pause(1500)
+    assert.deepEqual([(await srv.state()).pace.perDay, fake.sent.length], [100, 1], what)
+    forward(2 * 3600); await pause(100)
+    s = await srv.state()
+    assert.deepEqual([s.bulk.leftToday, s.bulk.proof], [0, null], 'then it is done for today')
+  }
+  srv = await go({ limit: 1000, count: 999, delivered: 950 }) // a day that 1.11 ended at 1,000 goes on after the update
+  forward(660)
+  await srv.until('more on the same day', (st) => st.bulk.sent === 2)
+  assert.equal((await srv.state()).pace.perDay, 2000)
+  srv = await go({ limit: 2500, count: 2499, delivered: 2400 })
+  forward(660); await pause(1500)
+  assert.deepEqual([(await srv.state()).pace.perDay, fake.sent.length], [2500, 1], 'the most in a day')
+})
+
+test('of the people who wrote, whoever wrote last gets it first; a list saved by an earlier version still counts', async () => {
+  const srv = await bulkServer()
+  srv.sock.ev.emit('messaging-history.set', {
+    contacts: [], chats: [{ id: jid(B), tcToken: Buffer.from('t'), conversationTimestamp: 300 }],
+    messages: [{ key: { remoteJid: jid(A) }, messageTimestamp: 100 }, { key: { remoteJid: jid(C) }, messageTimestamp: 200 }, { key: { remoteJid: jid(C) }, messageTimestamp: 50 }]
+  })
+  await pause(200)
+  await srv.start(list([many(1)[0], A, B, C]))
+  await srv.until('done', (st) => st.bulk?.status === 'done')
+  assert.deepEqual(fake.sent.map((m) => m.jid), [jid(B), jid(C), jid(A), jid(many(1)[0])])
+  const old = await onDay(srv, {}, [{ phone: A, text: 'x', status: 'sent', at: 1 }], { known: [A, B] })
+  assert.equal((await old.api('/api/bulk/check', { phones: [A, B, C], message: 'x' })).body.fresh, 1)
+})
+
+// ---------- the night ----------
+
+test('nothing goes out from 11:30 pm to 6 am: it stops at 11:30, says when it carries on, and does so by itself', async () => {
+  const clock = (h, m) => { const d = new Date(Date.now()); if (d.getHours() * 60 + d.getMinutes() >= h * 60 + m) d.setDate(d.getDate() + 1); d.setHours(h, m, 0, 0); skew += d - Date.now() }
+  clock(23, 28)
+  const srv = await bulkServer({ BULK_GAP_SECONDS: '60', BULK_PER_DAY: '200', BULK_QUIET_HOURS: '' })
+  await srv.start(list([A, B, C]))
+  await srv.until('the first', (st) => st.bulk.sent === 1)
+  clock(23, 30)
+  await pause(1500)
+  let s = await srv.state()
+  assert.deepEqual([fake.sent.length, s.bulk.status, s.bulk.leftToday, s.bulk.night], [1, 'running', 0, true])
+  const wakes = new Date(s.bulk.resumesAt)
+  assert.deepEqual([wakes.getHours(), wakes.getMinutes(), wakes.getDate() !== new Date(Date.now()).getDate()], [6, 0, true])
+  assert.equal((await srv.api('/api/test', { message: 'x' })).code, 200, 'a test to his own number may go')
+  clock(5, 58)
+  await pause(1500)
+  s = await srv.state()
+  assert.deepEqual([fake.sent.length, new Date(s.bulk.resumesAt).getDate()], [2, new Date(Date.now()).getDate()], 'only the test went; today at 6')
+  clock(6, 0)
+  s = await srv.until('the second', (st) => st.bulk.sent === 2)
+  assert.equal(s.bulk.night, false)
+})
+
+test("today's limit and the night together: it carries on when both are over", async () => {
+  const d = new Date(Date.now()); d.setDate(d.getDate() + 1); d.setHours(12, 0, 0, 0); skew += d - Date.now()
+  const srv = await bulkServer({ BULK_GAP_SECONDS: '0', BULK_PER_DAY: '1', BULK_QUIET_HOURS: '' })
+  await srv.start(list([A, B]))
+  await srv.until('the limit', (st) => st.bulk.resumesAt)
+  forward(12 * 3600) // midnight
+  const { resumesAt } = (await srv.state()).bulk
+  assert.equal(new Date(resumesAt).getHours(), 12, 'not at 6, as the limit lasts until noon')
+})
+
+// ---------- edge cases ----------
+
+test('the internet drops during a send: nobody is marked failed or sent twice, and it carries on by itself', async () => {
+  const srv = await bulkServer()
+  const closed = () => Object.assign(new Error('Connection Closed'), { output: { statusCode: 428 } })
+  let drops = 0
+  fake.send = async () => { if (drops < 4) { drops++; throw closed() } }
+  await srv.start(list([A, B]))
+  await srv.until('done', (st) => st.bulk.status === 'done', 12000)
+  assert.equal(drops, 4)
+  assert.deepEqual(fake.sent.map((m) => m.jid), [jid(A), jid(B)])
+})
+
+test('numbers as people really write them; ones that cannot be right are listed, not sent to', async () => {
+  const srv = await bulkServer()
+  const good = ['+92 (0)300 5550001', '0092-300-5550001', '\u0660\u0663\u0660\u0660\u0665\u0665\u0665\u0660\u0660\u0660\u0661', '\u06f0\u06f3\u06f0\u06f0\u06f5\u06f5\u06f5\u06f0\u06f0\u06f0\u06f1']
+  let { body } = await srv.api('/api/bulk/check', { csv: good.join(',x\n') + ',x' })
+  assert.deepEqual([body.total, body.duplicates, body.sample[0]?.phone], [1, 3, A], JSON.stringify(body.bad))
+  body = (await srv.api('/api/bulk/check', { csv: `042 35761234,x\n050 1234567,x\n${A},${'y'.repeat(4001)}` })).body
+  assert.equal(body.total, 0)
+  assert.match(body.bad[0].why, /country code/)
+  assert.match(body.bad[2].why, /4,000/)
+})
+
+test('STOP in the words people really use, in English, Roman Urdu and Urdu; other messages are not taken for it', async () => {
+  const srv = await bulkServer()
+  const says = (text) => many(100).slice(0, text.length).forEach((phone, i) => srv.sock.ev.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: jid(phone) }, message: { conversation: text[i] } }] }))
+  const left = async (n) => (await srv.api('/api/bulk/check', { phones: many(n), message: 'x' })).body.optedOut
+  const others = ['stop by the shop tomorrow?', 'When does the sale stop', 'dukan band hai?', 'Shop kab band karte ho', 'please remove one item', 'cancel my order', 'دکان بند ہے؟', 'message kar do', 'mat bhejo abhi, kal bhejna', 'I will not stop buying', 'Do not send the red one', 'ok', '']
+  says(others)
+  await pause(300)
+  assert.equal(await left(others.length), 0)
+  const stops = ['STOP', 'stop!!', 'Please stop', 'stop plz 🙏', 'Stop it', 'Stop sending me messages', 'stop messaging me', "Don't message me", 'do not send me messages again', 'No more messages please', 'Unsubscribe me', 'remove me from your list',
+    'band karo', 'Band kar do bhai', 'yeh band karein', 'message band karo', 'msg bhejna band kro', 'mujhe message mat karo', 'message na bhejo', 'mat bhejo', 'msgs mat bhejen please',
+    'بند کرو', 'بند کریں۔', 'پلیز بند کر دیں', 'میسج مت بھیجو', 'مجھے میسج نہ کریں', 'پیغام بھیجنا بند کریں', 'سٹاپ']
+  says(stops)
+  await pause(300)
+  for (let i = 0; i < stops.length; i++) assert.equal(await left(i + 1), i + 1, stops[i])
+})
+
+test('STOP is heard in a chat with disappearing messages too', async () => {
+  const srv = await bulkServer()
+  srv.sock.ev.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: jid(A) }, message: { ephemeralMessage: { message: { extendedTextMessage: { text: 'Stop' } } } } }] })
+  await pause(200)
+  assert.equal((await srv.api('/api/bulk/check', { csv: list([A]) })).body.optedOut, 1)
+})
+
+// ---------- link previews ----------
+
+async function site (pages) {
+  const { createServer } = await import('node:http')
+  const web = createServer((req, res) => {
+    const page = pages[req.url]
+    if (!page) { res.writeHead(404); return res.end() }
+    res.writeHead(200, { 'content-type': page.type || 'text/html' }); res.end(page.body || page)
+  })
+  await new Promise((resolve) => web.listen(0, '127.0.0.1', resolve))
+  return { url: 'http://127.0.0.1:' + web.address().port, close: () => web.close() }
+}
+
+test('a link brings its title, text and picture, from the page itself', async () => {
+  const srv = await bulkServer()
+  const web = await site({
+    '/shop': `<html><head><title>Plain</title><meta content='Ali&#39;s &amp; Sons' property="og:title"><meta name="description" content="Fresh &quot;stock&quot;"><meta property="og:image" content="/pic.png"></head></html>`,
+    '/plain': '<title> Only a\n title </title>', '/none': '<p>hello</p>', '/pic.png': { type: 'image/png', body: Buffer.from('png') }
+  })
+  const ask = async (link) => (await srv.api('/api/preview', { link })).body
+  assert.deepEqual(await ask(web.url + '/shop'), { link: web.url + '/shop', title: "Ali's & Sons", description: 'Fresh "stock"', image: 'data:image/png;base64,' + Buffer.from('png').toString('base64') })
+  assert.equal((await ask(web.url + '/plain')).title, 'Only a title')
+  for (const link of [web.url + '/none', web.url + '/missing', 'http://127.0.0.1:1/']) assert.equal(await ask(link), null, link)
+  web.close()
+})
+
+test('the preview goes out with the message, but only with the link it belongs to', async () => {
+  const srv = await bulkServer()
+  const link = 'https://yourshop.pk/new'
+  const preview = { link, title: 'New stock', description: 'Come and see', thumb: Buffer.from('jpeg').toString('base64') }
+  const { body } = await srv.api('/api/bulk/check', { phones: [A], message: 'Look: ' + link + '.' })
+  assert.equal(body.link, link, 'found in the message, without the full stop')
+  await srv.api('/api/bulk/start', { csv: `${A},Look: ${link}.\n${B},See https://yourshop.pk/new/other\n${C},No link`, preview, agreed: true })
+  await srv.until('done', (st) => st.bulk?.status === 'done')
+  const [a, b, c] = [A, B, C].map((p) => fake.sent.find((m) => m.jid === jid(p)).content.linkPreview)
+  assert.deepEqual({ ...a, jpegThumbnail: String(a.jpegThumbnail) }, { 'canonical-url': link, 'matched-text': link, title: 'New stock', description: 'Come and see', jpegThumbnail: 'jpeg' })
+  assert.deepEqual([b, c], [null, null])
+  assert.equal((await srv.api('/api/test', { message: link, preview })).code, 200)
+  assert.equal(fake.sent.at(-1).content.linkPreview.title, 'New stock')
+})
+
+// ---------- voice notes ----------
+
+test('a voice note goes as a voice note, on its own', async () => {
+  const srv = await bulkServer()
+  const { body: media } = await upload(srv, Buffer.from('OggS'), 'audio/ogg; codecs=opus', 'Voice note.ogg')
+  assert.equal(media.kind, 'voice')
+  const waveform = Array.from({ length: 64 }, (_, i) => i)
+  const body = { phones: [A], media: { id: media.id, seconds: 7.2, waveform }, agreed: true }
+  assert.equal((await srv.api('/api/bulk/check', { ...body, message: 'Hi' })).code, 400, 'WhatsApp has no voice notes with text')
+  assert.equal((await srv.api('/api/bulk/start', body)).code, 200)
+  await srv.until('done', (st) => st.bulk?.status === 'done')
+  const { content } = fake.sent[0]
+  assert.deepEqual([content.ptt, content.mimetype, content.seconds, [...content.waveform]], [true, 'audio/ogg; codecs=opus', 7, waveform])
+  assert.equal(await readFile(content.audio.url, 'utf8'), 'OggS')
 })

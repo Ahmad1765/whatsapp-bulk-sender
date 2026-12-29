@@ -18,11 +18,12 @@ phone, with no server and no laptop. The same program also runs on a computer wi
 
 - **Any WhatsApp account:** log in with a code or a QR, as a linked device
 - **Contacts from the phone,** from a `.vcf` file, or from a CSV with a separate message for each person
-- **Text, photos, videos, files up to 64 MB, and links**
+- **Text, photos, videos, voice notes, files up to 64 MB, and links** with their preview
+- **Post it to your Status too:** on the Android app, one tap opens WhatsApp with it, and you choose My status
 - **Review before sending:** see the message as they will, and send a test to your own number
 - **Results for each person:** read, delivered, sent, or not sent and why
 - **Automatic speed limits,** and it pauses by itself when WhatsApp or the replies show trouble
-- **STOP is respected:** anyone who replies just STOP is left out from then on
+- **STOP is respected:** anyone who replies STOP is left out from then on, also as "please stop", "band karo" or "بند کرو"
 - **No duplicates:** after a crash it carries on, and never sends the same person the message again by itself
 
 ## Quick start
@@ -61,24 +62,29 @@ this repository, and without it nobody can update an app that is already install
 1. **Log in:** type the WhatsApp number and tap Get code, then type the code into WhatsApp. To use another account:
    Settings, Log out.
 2. **Contacts:** they load from the phone. Contacts, Import adds a contacts file (`.vcf`) from another phone.
-3. **New message:** write it, add a photo, video, file or link, and choose people, everyone, or a CSV file.
+3. **New message:** write it, add a photo, video, voice note, file or link, and choose people, everyone, or a CSV file.
 4. **Review:** send a test to your own number, tick the box, send. Pause and Stop work at any time.
 5. **Results:** who read it, who has it, and who was not reached and why.
 
 In a CSV, the first column is the number and the second is that person's own message. In Excel, format the number column
 as Text and save as **CSV UTF-8**.
 
-Videos that are not MP4 or 3GP go as files, because not every phone can play them. Links open when tapped, but come
-without a preview picture.
+Videos that are not MP4 or 3GP go as files, because not every phone can play them. Links come
+with a preview when their page offers one; some sites, such as Instagram, refuse. Voice notes go without text.
 
 ## Sending limits
 
-One message goes out every 10 seconds, with two daily limits:
+First every number is checked, and those not on WhatsApp are left out. Then one message goes out every 10 seconds, first to
+people who wrote to this account before, with two daily limits:
 
 | | First day | After a good, full day | At most |
 |---|---|---|---|
-| People who wrote to this account before | 100 | doubles | 1,000 |
+| People who wrote to this account before | 250, doubling during the day while messages arrive well | stays | 2,500 |
 | People who never did | 20 | 10 more | 50 |
+
+Nothing goes out from 11:30 pm to 6 am, by the clock of the device it runs on (`BULK_QUIET_HOURS=off` turns that off).
+
+A day is 24 hours from its first message. When its limit is used up, sending stops and carries on by itself the next day.
 
 A bad day halves both. A new account starts over. Settings, Set it myself, gives one fixed limit instead.
 

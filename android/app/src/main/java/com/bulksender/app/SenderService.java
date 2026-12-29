@@ -1,5 +1,6 @@
 package com.bulksender.app;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -47,6 +48,7 @@ public class SenderService extends Service {
     private volatile boolean alive;
     private PowerManager.WakeLock wakeLock;
     private String shown = "";
+    private long alarmAt;
 
     private static native int startNode(String[] vars, String[] args);
 
@@ -88,6 +90,7 @@ public class SenderService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         shown = "Ready";
+        if (intent != null && intent.hasExtra("newDay")) wakeLock.acquire(60_000); // long enough for watch() to see that messages can go out again
         try {
             if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION, notification(shown), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             else startForeground(NOTIFICATION, notification(shown));
@@ -185,10 +188,11 @@ public class SenderService extends Service {
             boolean linking = wa != null && !wa.isNull("linking"); // he is in WhatsApp now, typing the code
             boolean limit = bulk != null && bulk.optInt("leftToday") == 0;
             sending = status.equals("running");
+            if (sending && limit && bulk.optLong("resumesAt") > 0) wakeAt(bulk.optLong("resumesAt"));
             if (sending && !limit) wakeLock.acquire(60_000); else wakeLock.release();
 
             String text = sending
-                ? "Sent " + bulk.optInt("sent") + " of " + bulk.optInt("total") + (limit ? ". Carries on tomorrow." : "")
+                ? "Sent " + bulk.optInt("sent") + " of " + bulk.optInt("total") + (limit ? ". Stopped for now, carries on by itself." : "")
                 : status.equals("paused") ? "Paused" : "Ready";
             if (!text.equals(shown)) {
                 shown = text;
@@ -198,6 +202,16 @@ public class SenderService extends Service {
             quiet = sending || linking || visible ? 0 : quiet + 1;
             if (quiet > 30) { main.post(this::stopSelf); return; }
         }
+    }
+
+    /** After today's limit the phone may sleep. A sleeping phone runs nothing, so Android wakes it when the next day starts. */
+    private void wakeAt(long time) {
+        if (time == alarmAt) return;
+        alarmAt = time;
+        Intent i = new Intent(this, SenderService.class).putExtra("newDay", true);
+        int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        PendingIntent start = Build.VERSION.SDK_INT >= 26 ? PendingIntent.getForegroundService(this, 1, i, flags) : PendingIntent.getService(this, 1, i, flags);
+        getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, time + 5000, start);
     }
 
     private JSONObject state() {

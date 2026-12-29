@@ -18,6 +18,7 @@ import android.provider.ContactsContract.CommonDataKinds.Phone;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -30,7 +31,7 @@ import org.json.JSONObject;
 
 /** Shows the sender's screens, and gives them what only an app can: the phone's contacts. */
 public class MainActivity extends Activity {
-    private static final int CONTACTS = 1, NOTIFICATIONS = 2, FILE = 3;
+    private static final int CONTACTS = 1, NOTIFICATIONS = 2, FILE = 3, MICROPHONE = 4;
     private static final String PAGE = "<meta name=viewport content='width=device-width'><body style='background:#F2F4F7;color:#5A6372;font:16px sans-serif;padding:48px 16px'>";
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -40,6 +41,7 @@ public class MainActivity extends Activity {
     private boolean inFront;
     private boolean contactsWanted;
     private ValueCallback<Uri[]> picked;
+    private PermissionRequest recording;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override protected void onCreate(Bundle saved) {
@@ -48,6 +50,7 @@ public class MainActivity extends Activity {
         web.setBackgroundColor(0xFFF2F4F7);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
+        web.getSettings().setTextZoom(Math.min(web.getSettings().getTextZoom(), 130)); // his letter size, up to where the screens still fit
         web.addJavascriptInterface(new Bridge(), "Android");
         web.setWebViewClient(new WebViewClient() {
             // Only the app's own screens open here, because they can ask for the contacts
@@ -61,6 +64,14 @@ public class MainActivity extends Activity {
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
+            // The screens ask for the microphone when he taps Voice note. Nothing else is given.
+            @Override public void onPermissionRequest(PermissionRequest r) {
+                boolean ours = "127.0.0.1".equals(r.getOrigin().getHost()) && java.util.Arrays.asList(r.getResources()).contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE);
+                if (!ours) { r.deny(); return; }
+                recording = r;
+                if (allowed(Manifest.permission.RECORD_AUDIO)) answerRecording();
+                else requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MICROPHONE);
+            }
             @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (picked != null) picked.onReceiveValue(null);
                 picked = callback;
@@ -153,11 +164,18 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        if (request == MICROPHONE) answerRecording();
         if (request != CONTACTS) return;
         if (allowed(Manifest.permission.READ_CONTACTS)) readContacts(); else give("null");
         if (Build.VERSION.SDK_INT >= 33 && !allowed(Manifest.permission.POST_NOTIFICATIONS)) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS); // for the progress of a send
         }
+    }
+
+    private void answerRecording() {
+        if (recording == null) return;
+        if (allowed(Manifest.permission.RECORD_AUDIO)) recording.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE}); else recording.deny();
+        recording = null;
     }
 
     private boolean allowed(String permission) { return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED; }
@@ -187,7 +205,33 @@ public class MainActivity extends Activity {
         web.evaluateJavascript("window.appBack ? appBack() : false", done -> { if (!"true".equals(done)) moveTaskToBack(true); });
     }
 
+    /** Opens WhatsApp with the text, photo or video ready. He chooses My status there, so WhatsApp itself posts it. */
+    private Intent share(String app, String text, String media, String type) {
+        Intent i = new Intent(Intent.ACTION_SEND).setPackage(app).setType(media.isEmpty() ? "text/plain" : type);
+        if (!text.isEmpty()) i.putExtra(Intent.EXTRA_TEXT, text);
+        if (!media.isEmpty()) {
+            Uri uri = Uri.parse("content://" + SharedMedia.ADDRESS + "/" + type + "/" + media);
+            i.putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).setClipData(ClipData.newRawUri("", uri));
+        }
+        return i;
+    }
+
     private class Bridge {
+        /** False if there is no WhatsApp on this phone. */
+        @JavascriptInterface public boolean postStatus(String text, String media, String type) {
+            java.util.List<Intent> found = new java.util.ArrayList<>();
+            for (String app : new String[]{"com.whatsapp", "com.whatsapp.w4b"}) {
+                if (getPackageManager().getLaunchIntentForPackage(app) != null) found.add(share(app, text, media, type));
+            }
+            if (found.isEmpty()) return false;
+            Intent open = found.get(0);
+            // WhatsApp and WhatsApp Business both here: he chooses
+            if (found.size() > 1) open = Intent.createChooser(open, "Status").putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{found.get(1)});
+            Intent go = open;
+            main.post(() -> { try { startActivity(go); } catch (RuntimeException e) { android.util.Log.e("BulkSender", "Could not open WhatsApp", e); } });
+            return true;
+        }
+
         @JavascriptInterface public void openWhatsApp() {
             main.post(() -> {
                 for (String app : new String[]{"com.whatsapp", "com.whatsapp.w4b"}) {

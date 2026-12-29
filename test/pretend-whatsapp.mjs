@@ -1,6 +1,6 @@
 // A pretend WhatsApp for trying the app on a phone without an account: npm run apk -- pretend
 // It accepts any code after 12 seconds. Messages go nowhere: they are printed, and "arrive" after a moment.
-// Photos, videos and files are prepared by the real library, up to the upload: that part failed on a phone once.
+// Photos, videos, voice notes and files are prepared by the real library, up to the upload: that part failed on a phone once.
 
 import { statSync } from 'node:fs'
 import pino from 'pino'
@@ -9,12 +9,12 @@ import make, { fake } from './fake-baileys.js'
 export * from './fake-baileys.js'
 
 fake.send = async (jid, c) => {
-  const media = c.image || c.video || c.document
+  const media = c.image || c.video || c.document || c.audio
   if (media) {
     const upload = async (path) => { console.log('encrypted', path, statSync(path).size); return { mediaUrl: 'https://x/y', directPath: '/y' } }
     await generateWAMessageContent(c, { logger: pino({ level: 'silent' }), upload })
   }
-  console.log('SENT', jid, c.text || c.caption || '', media ? `${Object.keys(c)[0]}, ${statSync(media.url).size} bytes` : '')
+  console.log('SENT', jid, c.text || c.caption || '', c.linkPreview ? `card: ${c.linkPreview.title}, picture ${c.linkPreview.jpegThumbnail?.length || 0} bytes` : '', c.ptt ? `voice note, ${c.seconds} seconds` : '', media ? `${Object.keys(c)[0]}, ${statSync(media.url).size} bytes` : '')
 }
 
 export default function makeWASocket (options) {

@@ -1,5 +1,7 @@
 // Bulk sender: the phone's screens. Talks to server.js; polls its state every 2 seconds.
 
+import { record, isVoice, voiceFacts } from './voice.js'
+
 const $app = document.getElementById('app')
 const $toast = document.getElementById('toast')
 
@@ -12,6 +14,14 @@ try {
   } else key = localStorage.getItem('sender-key') || ''
 } catch { /* storage blocked, keep the key from the URL */ }
 
+// Before Chrome 84, `gap` did nothing between things in a row: styles.css then uses margins
+const probe = document.createElement('div')
+probe.style.cssText = 'position:absolute;display:flex;flex-direction:column;row-gap:1px'
+probe.innerHTML = '<i></i><i></i>'
+document.body.append(probe)
+document.documentElement.classList.toggle('no-gap', probe.scrollHeight !== 1)
+probe.remove()
+
 const phoneApp = window.Android // set only inside the Android app
 const SHOW = 200 // rows drawn at once; search finds the rest
 let S = null
@@ -21,9 +31,9 @@ let people = [] // the phone's contacts: { phone, name, stopped }
 let peopleRev = null
 let results = new Map() // phone -> how the last send went for them
 let resultsSig = ''
-const blankDraft = () => ({ message: '', link: '', media: null, who: 'some', picked: new Set(), csv: '', csvName: '', agreed: false, check: null })
+const blankDraft = () => ({ message: '', link: '', media: null, who: 'some', picked: new Set(), csv: '', csvName: '', agreed: false, check: null, card: null })
 let draft = blankDraft()
-const ui = { phone: '', search: '', filter: 'all', armed: '', busy: '' }
+const ui = { phone: '', search: '', filter: 'all', armed: '', busy: '', rec: null }
 
 // ---------- helpers ----------
 
@@ -53,6 +63,7 @@ const I = {
   import: '<path d="M12 15V3M7 8l5-5 5 5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-8 9"/>',
   video: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5v5l4.5-2.5z"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>',
   file: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/>'
 }
 const icon = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" aria-hidden="true">${I[n]}</svg>`
@@ -71,16 +82,20 @@ const fmtTime = (t) => {
   const date = d.toDateString() === day(0) ? 'Today' : d.toDateString() === day(-1) ? 'Yesterday' : d.toLocaleDateString([], { day: 'numeric', month: 'short' })
   return `${date}, ${time}`
 }
+const fmtWhen = (t) => new Date(t).toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit' })
+const fmtClock = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`
+const textOf = (file) => new Response(file).text() // File.text() came with Chrome 76
 const duration = (seconds) => {
   const min = Math.max(1, Math.round(seconds / 60))
   return min < 90 ? `${min} min` : `${Math.round(min / 60)} hours`
 }
-// How long n messages take with the daily limits, when `fresh` of them go to people who never wrote to him
+// How long n messages take if it goes well, when `fresh` of them go to people who never wrote to him. The limit for those who
+// did grows during the day, up to p.most.
 function takes(n, fresh) {
   const p = S.pace
   const days = (left, today, limit, grow) => { let d = left > 0 ? 1 : 0; for (left -= today; left > 0; left -= limit) { d++; limit = grow(limit) } return d }
   const d = p.auto
-    ? Math.max(days(n - fresh, p.leftToday, p.perDay, (x) => Math.min(p.most, x * 2)), days(fresh, p.leftFresh, p.freshPerDay, (x) => Math.min(p.freshMost, x + 10)))
+    ? Math.max(days(n - fresh, p.most - (p.perDay - p.leftToday), p.most, (x) => x), days(fresh, p.leftFresh, p.freshPerDay, (x) => Math.min(p.freshMost, x + 10)))
     : days(n, p.leftToday, p.perDay, (x) => x)
   return d <= 1 ? duration(n * p.gap) : `${fmtNum(d)} days${p.auto ? ' if it goes well' : ''}`
 }
@@ -89,6 +104,7 @@ const nameOf = (phone) => people.find((p) => p.phone === phone)?.name || fmtPhon
 const linked = () => S.wa.connection === 'open'
 // Logged in, or logged in before and coming back by itself
 const inside = () => linked() || S.wa.connection === 'reconnecting' || (S.wa.connection === 'starting' && !S.wa.linking && !S.wa.finishing)
+const doneToday = () => S.bulk?.status === 'running' && linked() && !!S.bulk.resumesAt && !S.bulk.proof
 const sending = () => ['running', 'paused'].includes(S.bulk?.status)
 const reachable = () => people.filter((p) => !p.stopped)
 const chosen = () => draft.who === 'all' ? reachable().map((p) => p.phone) : draft.who === 'some' ? [...draft.picked] : []
@@ -140,7 +156,7 @@ function parts(b) {
   ]
 }
 const splitBar = (b) => `<div class="split" aria-hidden="true">${parts(b).filter((p) => p.n).map((p) => `<span class="${p.k}" style="flex: ${p.n}"></span>`).join('')}${b.left ? `<span class="todo" style="flex: ${b.left}"></span>` : ''}</div>`
-const mediaWord = (m) => ({ image: 'Photo', video: 'Video', file: m.name }[m.kind])
+const mediaWord = (m) => ({ image: 'Photo', video: 'Video', voice: 'Voice note', file: m.name }[m.kind])
 const bulkTitle = (b) => esc(b.text.split('\n')[0] || mediaWord(b.media))
 
 // ---------- logging in ----------
@@ -201,7 +217,7 @@ function viewHome() {
   <main class="stack">
     ${!people.length ? `<a class="card task" href="#import">${icon('people')}<span class="grow"><b>Load your contacts</b><span class="you">So you can choose who gets your messages</span></span>${icon('chev')}</a>` : ''}
     ${b ? `<a class="card" href="#${sending() ? 'sending' : 'results'}">
-      <span class="spread muted small"><span>${sending() ? (b.status === 'paused' ? 'Paused' : 'Sending now') : 'Last send'} · ${esc(fmtTime(b.createdAt))}</span>${icon('chev')}</span>
+      <span class="spread muted small"><span>${sending() ? (b.status === 'paused' ? 'Paused' : doneToday() ? (b.night ? 'Stopped for the night' : 'Done for today') : 'Sending now') : 'Last send'} · ${esc(fmtTime(b.createdAt))}</span>${icon('chev')}</span>
       <b>${bulkTitle(b)}</b>
       ${splitBar(b)}
       <span class="nums">${(sending()
@@ -211,7 +227,7 @@ function viewHome() {
     </a>` : ''}
     ${S.lockUntil && b?.status !== 'paused' ? `<section class="card task">${icon('info')}<span class="grow"><b>WhatsApp has restricted this number</b><span class="you">No new chats until ${esc(new Date(S.lockUntil).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}. Send nothing until then.</span></span></section>` : ''}
     ${b?.status === 'paused' ? `<a class="card task" href="#sending">${icon('pause')}<span class="grow"><b>Sending is paused</b><span class="you">${esc(b.error || 'Tap to carry on')}</span></span>${icon('chev')}</a>` : ''}
-    ${!b && people.length ? `<section class="card row-card">${icon('send')}<span class="grow"><b>Send your first message</b><span class="muted small">Text, a photo, a video, a file or a link. Each person gets it in their own chat, from your number. Nobody sees who else got it.</span></span></section>` : ''}
+    ${!b && people.length ? `<section class="card row-card">${icon('send')}<span class="grow"><b>Send your first message</b><span class="muted small">Text, a photo, a video, a voice note, a file or a link. Each person gets it in their own chat, from your number. Nobody sees who else got it.</span></span></section>` : ''}
     ${people.length ? `<a class="card row-card" href="#contacts">${icon('people')}<span class="grow"><b>${count(reachable().length, 'contact', 'contacts')}</b><span class="muted small">Left today: ${S.pace.auto ? `${fmtNum(S.pace.leftToday)} to people who wrote to you, ${fmtNum(S.pace.leftFresh)} to new people` : `${fmtNum(S.pace.leftToday)} messages`}</span></span>${icon('chev', 'muted')}</a>` : ''}
   </main>
   <div class="actions over-nav">${sending() ? `<a class="btn" href="#sending">${icon('send')}See progress</a>` : `<a class="btn" href="#new">${icon('plus')}New message</a>`}</div>
@@ -223,6 +239,7 @@ function viewHome() {
 function mediaPreview(m, controls) {
   if (m.kind === 'image') return `<img src="${esc(m.preview)}" alt="Your photo">`
   if (m.kind === 'video') return `<video src="${esc(m.preview)}#t=0.1" ${controls ? 'controls' : ''} muted playsinline preload="metadata" aria-label="Your video"></video>`
+  if (m.kind === 'voice') return `<audio src="${esc(m.preview)}" controls aria-label="Your voice note"></audio>`
   return `<span class="filebox">${icon('file')}<span class="grow"><b>${esc(m.name)}</b><span class="muted small">${fmtSize(m.size)}</span></span></span>`
 }
 
@@ -230,6 +247,7 @@ function viewNew() {
   const m = draft.media
   const n = chosen().length
   const uploading = ui.busy === 'media'
+  const voice = m?.kind === 'voice'
   const who = draft.who === 'all'
     ? `<span class="hint">${people.length ? `${nPeople(n)}, each in their own chat` : 'No contacts loaded yet'}</span>`
     : draft.who === 'some'
@@ -240,15 +258,16 @@ function viewNew() {
   return `${bar('New message', 'home', true)}
   <main class="stack">
     ${m ? `<div class="media">${mediaPreview(m, true)}<span class="spread"><span class="muted small">${m.kind === 'file' ? 'Sent as a file' : `${mediaWord(m)}, ${fmtSize(m.size)}`}</span><button type="button" class="btn-text btn-danger" data-act="drop-media">${icon('trash')}Remove</button></span></div>`
+      : ui.rec ? `<div class="picker"><span class="state sending wide" role="status"><span class="dot"></span>Recording <span id="clock">${fmtClock((Date.now() - ui.rec.since) / 1000)}</span></span><button type="button" class="btn-2" data-act="rec-stop">${icon('stop')}Stop</button><button type="button" class="btn-2" data-act="rec-cancel">${icon('trash')}Cancel</button></div>`
       : `<div class="picker">${uploading ? '<span class="muted" role="status">Adding it</span>' : `
-        <label class="btn-2" for="visual">${icon('image')}Photo or video</label><label class="btn-2" for="document">${icon('file')}File</label>`}</div>`}
+        <label class="btn-2" for="visual">${icon('image')}Photo or video</label><label class="btn-2" for="document">${icon('file')}File</label><button type="button" class="btn-2 wide" data-act="rec">${icon('mic')}Voice note</button>`}</div>`}
     <input id="visual" type="file" accept="image/*,video/*" class="sr">
     <input id="document" type="file" class="sr">
-    ${field('message', 'Message', `<textarea id="message" rows="4" maxlength="4000" dir="auto">${esc(draft.message)}</textarea>`, 'Tell people they can reply STOP. Anyone who does is left out from then on.')}
-    ${field('link', 'Link <span class="muted">(optional)</span>', `<input id="link" type="url" inputmode="url" autocapitalize="none" autocomplete="off" placeholder="https://yourshop.pk" value="${esc(draft.link)}">`)}
+    ${voice ? '<p class="muted small">A voice note goes on its own: WhatsApp has none with text or a link.</p>' : `${field('message', 'Message', `<textarea id="message" rows="4" maxlength="4000" dir="auto">${esc(draft.message)}</textarea>`, 'Tell people they can reply STOP. Anyone who does, also in Urdu, is left out from then on.')}
+    ${field('link', 'Link <span class="muted">(optional)</span>', `<input id="link" type="url" inputmode="url" autocapitalize="none" autocomplete="off" placeholder="https://yourshop.pk" value="${esc(draft.link)}">`)}`}
     <div class="field"><b class="small">Send to</b>${segments('who', 'Send to', [['some', 'Choose'], ['all', 'Everyone'], ['csv', 'CSV file']], draft.who)}${who}</div>
   </main>
-  <div class="actions"><button type="button" class="btn" data-act="check" ${ui.busy ? 'disabled' : ''}>Review before sending${icon('next')}</button></div>`
+  <div class="actions"><button type="button" class="btn" data-act="check" ${ui.busy || ui.rec ? 'disabled' : ''}>Review before sending${icon('next')}</button></div>`
 }
 
 // ---------- people ----------
@@ -318,24 +337,35 @@ function viewImport() {
 
 // ---------- review ----------
 
+// What would go to his Status, or null. WhatsApp has none with files, and one person's own message is not for everybody.
+function statusPost() {
+  const m = draft.media
+  if (!phoneApp?.postStatus || (m && !['image', 'video'].includes(m.kind))) return null
+  const text = draft.who === 'csv' ? [draft.message.trim(), draft.link.trim()].filter(Boolean).join('\n\n') : draft.check.sample[0]?.text || ''
+  return m || text ? { text, id: m?.id || '', type: m?.type || '' } : null
+}
+
 function viewReview() {
   const c = draft.check
   const m = draft.media
   const left = (label, n) => n ? `<div><span>${label}</span><span>${fmtNum(n)}, left out</span></div>` : ''
   const first = c.sample[0]
+  const card = draft.card
+  const linkCard = card ? `<span class="linkcard">${card.thumb ? `<img src="data:image/jpeg;base64,${esc(card.thumb)}" alt="">` : ''}<span class="grow"><b dir="auto">${esc(card.title)}</b>${card.description ? `<span class="muted small" dir="auto">${esc(card.description.slice(0, 120))}</span>` : ''}</span></span>` : ''
   return `${bar('Check before sending', 'new')}
   <main class="stack">
     ${first ? `<span class="muted small">${c.total === 1 ? 'They get' : 'Each person gets'} this in a private chat from you${draft.who === 'csv' ? '. This is the first one.' : ''}</span>
     <div class="chat"><span class="small">To ${esc(nameOf(first.phone))}</span>
-      <div class="bubble">${m ? mediaPreview(m, true) : ''}${first.text ? `<p dir="auto">${esc(first.text).replace(/https?:\/\/\S+/g, (u) => `<span class="linkish">${u}</span>`)}</p>` : ''}</div></div>` : ''}
+      <div class="bubble">${m ? mediaPreview(m, true) : ''}${linkCard}${first.text ? `<p dir="auto">${esc(first.text).replace(/https?:\/\/\S+/g, (u) => `<span class="linkish">${u}</span>`)}</p>` : ''}</div>${c.link && !card ? '<span class="small">The page of this link has no preview, so people see only the link.</span>' : ''}</div>` : ''}
     <section class="card kv">
       <div><span>To</span><span>${nPeople(c.total)}</span></div>
       ${left('Rows with a problem', c.badCount)}${left('Duplicates', c.duplicates)}${left('Replied STOP', c.optedOut)}
-      <div><span>How</span><span>One every ${S.pace.gap < 60 ? S.pace.gap + ' seconds' : count(S.pace.gap / 60, 'minute', 'minutes')}, ${S.pace.auto ? 'people who wrote to you first' : `up to ${fmtNum(S.pace.perDay)} a day`}</span></div>
+      <div><span>How</span><span>One every ${S.pace.gap < 60 ? S.pace.gap + ' seconds' : count(S.pace.gap / 60, 'minute', 'minutes')}, ${S.pace.auto ? 'people who wrote to you first' : `up to ${fmtNum(S.pace.perDay)} a day`}${S.pace.quiet ? `, none from ${esc(S.pace.quiet)}` : ''}</span></div>
       ${c.fresh ? `<div><span>Never wrote to you</span><span>${fmtNum(c.fresh)}${S.pace.auto ? `, ${fmtNum(S.pace.freshPerDay)} a day` : ''}</span></div>` : ''}
       ${c.total ? `<div><span>Takes</span><span>about ${takes(c.total, c.fresh)}</span></div>` : ''}
-      <div class="warn">${icon('info')}<span>${c.fresh > 50 ? `${fmtNum(c.fresh)} of these people never wrote to this number. Starting that many new chats is what gets numbers restricted. For them, the paid Business broadcasts in the WhatsApp Business app are safer.` : `WhatsApp doesn't allow bulk messages, and can ban ${esc(fmtPhone(S.wa.me) || 'your number')} for them.`}</span></div>
+      <div class="warn">${icon('info')}<span>${c.fresh > 50 ? `${fmtNum(c.fresh)} of these people never wrote to this number. Starting that many new chats is what gets numbers restricted, so they go slowly. Faster and safer: share wa.me/${esc(String(S.wa.me || '').split('@')[0])} where they see it, such as your shop or page. Whoever writes to you moves to the front.` : `WhatsApp doesn't allow bulk messages, and can ban ${esc(fmtPhone(S.wa.me) || 'your number')} for them.`}</span></div>
     </section>
+    ${statusPost() ? `<section class="card"><button type="button" class="btn-2" data-act="status">${icon('image')}Post to my Status too</button><span class="muted small">Opens WhatsApp. Choose My status there. People you saved, who saved you too, can see it. Nobody gets a message.</span></section>` : ''}
     ${c.bad.length ? `<ul class="card list">${c.bad.map((x) => `<li><span class="grow"><span class="mono">Row ${x.row}: ${esc(x.value || 'empty')}</span><span class="err">${esc(x.why)}</span></span></li>`).join('')}</ul>` : ''}
     ${c.total ? `<label class="card row-card check"><input type="checkbox" id="agree" ${draft.agreed ? 'checked' : ''}><span class="grow">These people know me and agreed to get messages</span></label>` : ''}
   </main>
@@ -353,15 +383,22 @@ function viewSending() {
   const done = b.total - b.left
   const CELLS = Math.min(20, b.total)
   const at = Math.min(CELLS - 1, Math.floor(done / b.total * CELLS))
-  const wait = !running ? '' : !linked() ? 'Waiting for WhatsApp to reconnect' : !b.leftToday ? "Today's limit is reached. It carries on tomorrow by itself." : ''
+  const today = doneToday()
+  const night = today && b.night
+  const wait = !running ? '' : !linked() ? 'Waiting for WhatsApp to reconnect' : night ? `No messages from ${esc(S.pace.quiet || 'night to morning')}. It carries on by itself ${fmtWhen(b.resumesAt)}.` : today ? `Today's limit is reached, so it stopped. It carries on by itself ${fmtWhen(b.resumesAt)}.` : ''
+  const checking = running && b.checking > 0
+  const proof = running && linked() && b.proof
   const now = b.recent.findIndex((r) => r.status === 'waiting' || r.status === 'sending')
-  return `<header class="top"><div><h1>${running ? 'Sending' : 'Paused'}</h1><span class="sub">${bulkTitle(b)}</span></div><a class="btn-text" href="#home">Hide</a></header>
+  return `<header class="top"><div><h1>${!running ? 'Paused' : night ? 'Stopped for the night' : today ? 'Done for today' : proof ? 'Waiting for results' : checking ? 'Checking numbers' : 'Sending'}</h1><span class="sub">${bulkTitle(b)}</span></div><a class="btn-text" href="#home">Hide</a></header>
   <main class="stack">
     <section class="card">
       <span class="spread"><span><span class="big">${fmtNum(done)}</span> <span class="muted">of ${fmtNum(b.total)}</span></span><span class="muted small">about ${takes(b.left, b.leftFresh)} left</span></span>
       <div class="strip" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="${b.total}" aria-valuenow="${done}" style="--n: ${CELLS}">${Array.from({ length: CELLS }, (_, i) => `<span class="${i < at ? 'sent' : i === at && running ? 'sending' : ''}"></span>`).join('')}</div>
       ${b.error ? `<span class="err">${esc(b.error)}</span>` : ''}
       ${wait ? `<span class="err">${wait}</span>` : ''}
+      ${proof ? `<span class="muted small">${fmtNum(proof.arrived)} of ${fmtNum(proof.needed)} needed have arrived. When enough arrive and few people reply STOP, it carries on today with twice as many. It waits at least 10 minutes.</span>` : ''}
+      ${checking ? `<span class="muted small">${count(b.checking, 'number', 'numbers')} to check first: is it on WhatsApp? Then the messages start.</span>` : ''}
+      ${b.invalid ? `<span class="muted small">${b.invalid === 1 ? '1 number is' : fmtNum(b.invalid) + ' numbers are'} not on WhatsApp and left out.</span>` : ''}
     </section>
     <ul class="card list">${b.recent.map((r, i) => `<li class="${i === now && running ? 'now' : ''}"><span class="grow" dir="auto">${esc(nameOf(r.phone))}</span>${
       i === now ? `<span class="state ${running ? 'sending' : ''}">${running ? 'Next' : 'Waiting'}</span>`
@@ -407,8 +444,9 @@ function viewSettings() {
     <b class="muted small">Sending</b>
     <section class="card">
       <div class="field"><b class="small">Speed</b>${segments('auto', 'Speed', [[true, 'Automatic'], [false, 'Set it myself']], p.auto)}</div>
+      ${p.quiet ? `<p class="small">No messages from ${esc(p.quiet)}.</p>` : ''}
       ${p.auto ? `<p class="small">Today: up to ${fmtNum(p.perDay)} people who wrote to you before, and ${fmtNum(p.freshPerDay)} who never did. One every ${p.gap} seconds.</p>
-      <p class="muted small">After good days the limits grow, to ${fmtNum(p.most)} and ${fmtNum(p.freshMost)}. After a bad day they halve. Starting many new chats is what WhatsApp restricts, so new people go slowly.</p>` : `
+      <p class="muted small">When the messages arrive well, the first limit doubles during the day, up to ${fmtNum(p.most)}. The one for new people grows each good day, up to ${fmtNum(p.freshMost)}. After a bad day both halve. Starting many new chats is what WhatsApp restricts, so new people go slowly.</p>` : `
       <div class="field"><b class="small">Wait between people</b>${segments('gap', 'Wait between people', p.gaps.map((g) => [g, g < 60 ? g + ' sec' : g / 60 + ' min']), p.gap)}</div>
       <div class="field"><b class="small">Most messages a day</b>${segments('perDay', 'Most messages a day', p.perDays.map((n) => [n, n]), p.perDay)}</div>
       <p class="muted small">Slower is safer. Faster makes it more likely that WhatsApp bans the number.</p>`}
@@ -454,7 +492,9 @@ function render(force = false) {
   const focus = document.activeElement?.id
   const at = document.activeElement?.selectionStart
   const y = window.scrollY
+  if (ui.rec && r !== 'new') stopRecording() // he left the screen: nothing records unseen
   $app.innerHTML = r === 'login' ? viewLogin() : VIEWS[r]()
+  $app.classList.toggle('with-nav', !!$app.querySelector('.nav'))
   paint()
   // Redrawn while he was typing: put the cursor and the scrolling back
   const el = same && focus && document.getElementById(focus)
@@ -480,6 +520,7 @@ function paintPicked() {
 // Anything edited after the review means reviewing again, so what was reviewed is what gets sent
 function edited() {
   draft.check = null
+  draft.card = null
   draft.agreed = false
 }
 
@@ -537,10 +578,26 @@ function shrink(source, width, height, max) {
   const c = document.createElement('canvas')
   c.width = Math.max(1, Math.round(width * scale))
   c.height = Math.max(1, Math.round(height * scale))
-  c.getContext('2d').drawImage(source, 0, 0, c.width, c.height)
+  const x = c.getContext('2d')
+  x.fillStyle = '#fff' // behind see-through pictures, which would turn black as JPEG
+  x.fillRect(0, 0, c.width, c.height)
+  x.drawImage(source, 0, 0, c.width, c.height)
   return c
 }
 const thumbOf = (source, width, height) => shrink(source, width, height, 96).toDataURL('image/jpeg', 0.6).split(',')[1]
+
+// The card WhatsApp shows under a link: the title and text of the page, and its picture made small
+async function cardOf(link) {
+  const page = await api('/api/preview', { link }).catch(() => null)
+  if (!page) return null
+  const { image, ...card } = page
+  if (image) {
+    const img = new Image()
+    img.src = image
+    try { await img.decode(); card.thumb = shrink(img, img.naturalWidth, img.naturalHeight, 192).toDataURL('image/jpeg', 0.7).split(',')[1] } catch { /* the card goes without it */ }
+  }
+  return card
+}
 
 // The first moment of a video, its size and length. A video this phone can't open still goes, without a preview.
 function videoFacts(url) {
@@ -564,8 +621,10 @@ async function addMedia(file, asFile) {
   let blob = file
   let facts = {}
   let name = file.name
+  const voice = asFile && await isVoice(file)
+  if (voice) { ({ blob, ...facts } = await voiceFacts(file)); asFile = false }
   // Photos become a JPEG of up to 1600 pixels, like WhatsApp does itself. A moving GIF would stop moving, so it goes as a file.
-  if (!asFile && file.type.startsWith('image/') && file.type !== 'image/gif') {
+  if (!asFile && !voice && file.type.startsWith('image/') && file.type !== 'image/gif') {
     let bmp
     try { bmp = await createImageBitmap(file) } catch { throw new Error('This phone cannot open that photo. Add it with File instead.') }
     const c = shrink(bmp, bmp.width, bmp.height, 1600)
@@ -575,12 +634,22 @@ async function addMedia(file, asFile) {
   }
   if (blob.size > 64 * 1024 * 1024) throw new Error('That file is larger than 64 MB')
   // As a file, even a photo or video: a neutral type keeps it from opening as one
-  const type = asFile && /^(image|video)\//.test(blob.type) ? 'application/octet-stream' : blob.type || 'application/octet-stream'
+  const type = voice ? 'audio/ogg' : asFile && /^(image|video)\//.test(blob.type) ? 'application/octet-stream' : blob.type || 'application/octet-stream'
   const media = await api('/api/media', blob, { 'content-type': type, 'x-name': encodeURIComponent(name) })
   const preview = URL.createObjectURL(blob)
   if (media.kind === 'video') facts = await videoFacts(preview)
   dropMedia()
   draft.media = { ...media, ...facts, preview }
+}
+
+// what: 'stop' keeps the recording, anything else throws it away
+async function stopRecording(what) {
+  const { rec, timer } = ui.rec
+  ui.rec = null
+  clearInterval(timer)
+  if (what !== 'stop') return rec.cancel()
+  const { blob } = await rec.stop()
+  await addMedia(new File([blob], 'Voice note.ogg', { type: 'audio/ogg' }), true)
 }
 
 function dropMedia() {
@@ -609,8 +678,12 @@ async function busy(what, fn) {
 }
 
 const payload = () => {
-  const { id, thumb, width, height, seconds } = draft.media || {}
-  return { phones: chosen(), csv: draft.who === 'csv' ? draft.csv : '', message: draft.message, link: draft.link, media: id && { id, thumb, width, height, seconds } }
+  const { id, kind, thumb, width, height, seconds, waveform } = draft.media || {}
+  const voice = kind === 'voice'
+  return {
+    phones: chosen(), csv: draft.who === 'csv' ? draft.csv : '', message: voice ? '' : draft.message, link: voice ? '' : draft.link,
+    media: id && { id, thumb, width, height, seconds, waveform }, preview: draft.card
+  }
 }
 
 const actions = {
@@ -645,6 +718,15 @@ const actions = {
     paint()
   },
   'drop-media'() { dropMedia(); render(true) },
+  rec() {
+    return busy('mic', async () => {
+      const rec = await record()
+      const since = Date.now()
+      ui.rec = { rec, since, timer: setInterval(() => { const c = document.getElementById('clock'); if (c) c.textContent = fmtClock((Date.now() - since) / 1000) }, 500) }
+    })
+  },
+  'rec-stop'() { return busy('media', () => stopRecording('stop')) },
+  'rec-cancel'() { return busy('mic', () => stopRecording()) },
   check() {
     if (!draft.message.trim() && !draft.link.trim() && !draft.media && !(draft.who === 'csv' && draft.csv)) return toast('Write a message, or add a photo, video, file or link')
     if (draft.who === 'csv' ? !draft.csv : !chosen().length) return toast(draft.who === 'csv' ? 'Choose the CSV file first' : 'Choose who gets it first')
@@ -652,16 +734,23 @@ const actions = {
       const asked = JSON.stringify(payload())
       const check = await api('/api/bulk/check', payload())
       if (asked !== JSON.stringify(payload())) return // edited meanwhile
+      const card = check.link && await cardOf(check.link)
+      if (asked !== JSON.stringify(payload())) return
       edited()
       draft.check = check
+      draft.card = card || null
       go('review')
     })
   },
   test() {
     return busy('test', async () => {
-      await api('/api/test', { ...payload(), message: draft.message || draft.check.sample[0]?.text })
+      await api('/api/test', { ...payload(), message: payload().message || draft.check.sample[0]?.text })
       toast('Sent. Look in the chat with yourself in WhatsApp.')
     })
+  },
+  status() {
+    const { text, id, type } = statusPost()
+    if (!phoneApp.postStatus(text, id, type)) toast('WhatsApp is not on this phone')
   },
   start() {
     return busy('start', async () => {
@@ -704,13 +793,13 @@ document.addEventListener('change', async (e) => {
   if (/\.xlsx?$/i.test(file.name)) return toast('In Excel, save it as CSV UTF-8 first')
   if (file.size > 10 * 1024 * 1024) return toast('That file is larger than 10 MB')
   if (t.id === 'csv') {
-    Object.assign(draft, { csv: await file.text(), csvName: file.name })
+    Object.assign(draft, { csv: await textOf(file), csvName: file.name })
     edited()
     render(true)
   }
   if (t.id === 'vcf') {
     busy('import', async () => {
-      const { found, ...state } = await api('/api/contacts/import', { text: await file.text() })
+      const { found, ...state } = await api('/api/contacts/import', { text: await textOf(file) })
       S = state
       await loadPeople()
       toast(`${count(found, 'number', 'numbers')} added`)

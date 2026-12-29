@@ -197,6 +197,65 @@ test('a dropped connection comes back by itself', async () => {
   await srv.until('back', (st) => st.wa.connection === 'open')
 })
 
+// ---------- staying logged in ----------
+
+test('a login keeps its WhatsApp version when the connection drops and when the app restarts; refused as too old, it takes the new one', async () => {
+  const srv = await linkedServer()
+  fake.latest = [2, 3000, 1000] // WhatsApp brings out a new one
+  let count = fake.sockets.length
+  srv.sock.close(428)
+  ;(await nextSocket(count)).open()
+  await srv.until('back', (st) => st.wa.connection === 'open')
+  assert.deepEqual(fake.versions.at(-1), [2, 3000, 999], 'after a drop')
+
+  await pause(100)
+  const creds = JSON.parse(await readFile(join(srv.dir, 'auth', 'creds.json'), 'utf8'))
+  fake.latest = [2, 3000, 999]
+  const again = await startServer({ loggedIn: true, creds: { ...creds, waVersion: [2, 3000, 998] } })
+  await reconnect(again)
+  assert.deepEqual(creds.waVersion, [2, 3000, 999], 'saved with the login')
+  assert.deepEqual(fake.versions.at(-1), [2, 3000, 998], 'after a restart')
+
+  count = fake.sockets.length
+  fake.sockets.at(-1).close(405)
+  ;(await nextSocket(count)).open()
+  await again.until('back', (st) => st.wa.connection === 'open')
+  assert.deepEqual(fake.versions.at(-1), [2, 3000, 999], 'after a refusal')
+})
+
+test('the app was closed while it saved the login: it opens logged in, from the copy before', async () => {
+  for (const creds of ['', '{"account":{"det']) { // empty after the battery died, or cut off
+    const srv = await startServer({ loggedIn: true, creds, backup: { account: {} } })
+    assert.equal((await srv.state()).wa.connection, 'starting')
+    await reconnect(srv)
+    assert.ok(existsSync(join(srv.dir, 'auth')))
+  }
+  const srv = await startServer({ loggedIn: true, creds: '' })
+  assert.match((await srv.state()).wa.error, /Could not read the saved login/)
+  assert.ok(existsSync(join(srv.dir, 'auth', 'creds.json')), 'not thrown away')
+})
+
+test('a network that refuses the connection is not WhatsApp logging out or banning: it tries again and keeps the login', async () => {
+  for (const code of [401, 403]) {
+    const srv = await linkedServer()
+    const count = fake.sockets.length
+    srv.sock.close(code, { message: `WebSocket Error (Unexpected server response: ${code})` })
+    const next = await nextSocket(count)
+    assert.equal((await srv.state()).wa.connection, 'reconnecting')
+    assert.ok(existsSync(join(srv.dir, 'auth', 'creds.json')))
+    next.open()
+    await srv.until('back', (st) => st.wa.connection === 'open')
+  }
+})
+
+test('when WhatsApp itself logs the app out, the screen gives its reason', async () => {
+  const srv = await linkedServer()
+  srv.sock.close(401, { message: 'Stream Errored (conflict)', data: { tag: 'conflict', attrs: { type: 'device_removed' } } })
+  const { wa } = await srv.until('the reason', (st) => st.wa.error)
+  assert.match(wa.error, /logged the app out \(device_removed\)/)
+  await waitFor('the old login removed', () => !existsSync(join(srv.dir, 'auth')))
+})
+
 // ---------- contacts ----------
 
 test('the phone\'s saved contacts load after login, by name, however WhatsApp sends them, and survive a restart', async () => {

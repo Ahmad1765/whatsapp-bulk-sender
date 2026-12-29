@@ -10,14 +10,20 @@ export const fake = (globalThis.__fakeWa ??= {
   sent: [], // every message the server sent: { jid, content }
   codes: [], // every code registered with WhatsApp
   versions: [], // the WhatsApp version each socket was started with
+  latest: [2, 3000, 999], // the version the lookup finds
   lock: { isActive: false }, // WhatsApp's answer about new chats
   quota: { total_quota: -1 },
   notOnWhatsApp: [], // numbers without WhatsApp
+  otherJid: {}, // numbers WhatsApp knows by another one, as in Brazil: asked for -> its own
+  checks: [], // every question which numbers are on WhatsApp: a list of numbers each
+  tokens: {}, // contact tokens saved with the login: jid -> { token }
+  numbers: {}, // hidden id (lid) -> number
   msgCount: 0,
   pairing: null, // optional: async (phone) => code, or throw
   send: null // optional: async (jid, content) => result, or throw
 })
 
+export const DEFAULT_CONNECTION_CONFIG = { version: [2, 3000, 1] }
 export const DisconnectReason = { loggedOut: 401, timedOut: 408, connectionClosed: 428, restartRequired: 515 }
 export const Browsers = { macOS: () => ['Mac OS', 'Chrome', '14'] }
 export const jidNormalizedUser = (jid) => {
@@ -25,24 +31,30 @@ export const jidNormalizedUser = (jid) => {
   const [user, server] = String(jid).split('@')
   return user.split(':')[0] + '@' + server
 }
-// Keeps the login in creds.json, like the real one
+// Keeps the login in creds.json, like the real one, which also falls back to the copy from before the last save,
+// and throws if neither can be read
 export async function useMultiFileAuthState (dir) {
   const file = join(dir, 'creds.json')
-  let creds = { registered: false }
-  try { creds = JSON.parse(readFileSync(file, 'utf8')) } catch { /* a new login */ }
-  return { state: { creds, keys: {} }, saveCreds: async () => writeFileSync(file, JSON.stringify(creds)) }
+  let creds, broken
+  for (const f of [file, file + '.bak']) try { creds ??= JSON.parse(readFileSync(f, 'utf8')) } catch (e) { if (e.code !== 'ENOENT') broken = e }
+  if (!creds && broken) throw broken
+  creds ??= { registered: false } // a new login
+  const keys = { get: async (type, ids) => type === 'tctoken' ? Object.fromEntries(ids.map((id) => [id, id === '__index' ? { token: Buffer.from(JSON.stringify(Object.keys(fake.tokens))) } : fake.tokens[id]])) : {} }
+  return { state: { creds, keys }, saveCreds: async () => writeFileSync(file, JSON.stringify(creds)) }
 }
 
-const closeWith = (ev, statusCode) =>
-  ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode } } } })
+// error: what the real one adds, { message, data }
+const closeWith = (ev, statusCode, error) =>
+  ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode }, ...error } } })
 
-export async function fetchLatestBaileysVersion () { return { version: [2, 3000, 999] } }
+export async function fetchLatestBaileysVersion () { return { version: fake.latest } }
 
 export default function makeWASocket ({ version, auth }) {
   fake.versions.push(version)
   const ev = new EventEmitter()
   const s = {
     ev,
+    signalRepository: { lidMapping: { async getPNForLID (lid) { if (fake.numbers[lid] instanceof Error) throw fake.numbers[lid]; return fake.numbers[lid] || null } } },
     user: null,
     async requestPairingCode (phone, code) {
       code ??= fake.pairing ? await fake.pairing(phone) : 'ABCD1234'
@@ -51,7 +63,12 @@ export default function makeWASocket ({ version, auth }) {
       ev.emit('creds.update')
       return code
     },
-    async onWhatsApp (phone) { return fake.notOnWhatsApp.includes(phone) ? [] : [{ jid: phone + "@s.whatsapp.net", exists: true }] },
+    // Like the real one: it takes many at once, and leaves out those that are not on WhatsApp
+    async onWhatsApp (...phones) {
+      fake.checks.push(phones)
+      if (fake.check) await fake.check(phones)
+      return phones.filter((p) => !fake.notOnWhatsApp.includes(p)).map((p) => ({ jid: (fake.otherJid[p] || p) + '@s.whatsapp.net', exists: true }))
+    },
     async fetchAccountReachoutTimelock () { ev.emit('connection.update', { reachoutTimeLock: fake.lock }) },
     async fetchNewChatMessageCap () { return fake.quota },
     async sendMessage (jid, content) {
@@ -69,7 +86,7 @@ export default function makeWASocket ({ version, auth }) {
       ev.emit('creds.update')
       ev.emit('connection.update', { connection: 'open' })
     },
-    close (statusCode) { closeWith(ev, statusCode) }
+    close (statusCode, error) { closeWith(ev, statusCode, error) }
   }
   fake.sockets.push(s)
   return s

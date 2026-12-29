@@ -4,6 +4,7 @@
 // "npm run apk -- pretend" one with a pretend WhatsApp, to try everything after the login without an account.
 
 import { build } from 'esbuild'
+import { packScreens } from './screens.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import { cpSync, existsSync, globSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -50,7 +51,7 @@ await build({
   external: ['sharp', 'jimp', 'link-preview-js', 'audio-decode'], // only for pictures and sound, which are not sent
   banner: { js: "import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);" }
 })
-cpSync(join(ROOT, 'public'), join(assets, 'public'), { recursive: true })
+await packScreens(join(assets, 'public'))
 // The WhatsApp library reads this from beside the bundle as it starts
 cpSync(join(ROOT, 'node_modules', 'baileys-core', 'dist', 'wasm'), join(assets, 'wasm'), { recursive: true })
 

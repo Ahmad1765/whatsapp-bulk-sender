@@ -4,12 +4,16 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { chromium, devices } from 'playwright-core'
+import { createServer } from 'node:http'
+import { mkdtemp, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fake, ME, jid, pause, waitFor, startServer, linkedServer } from './helpers.js'
 
 let browser
 before(async () => {
   for (const channel of ['chrome', 'msedge']) {
-    try { browser = await chromium.launch({ channel }); break } catch { /* try the next browser */ }
+    try { browser = await chromium.launch({ channel, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] }); break } catch { /* try the next browser */ }
   }
   assert.ok(browser, 'The screen tests need Google Chrome or Microsoft Edge installed')
 })
@@ -21,7 +25,7 @@ async function phone (srv, query = '?key=testkey', { inApp = false } = {}) {
   if (inApp) {
     await ctx.addInitScript(() => {
       window.calls = []
-      window.Android = { loadContacts: () => window.calls.push('contacts'), copy: (t) => window.calls.push('copy ' + t), openWhatsApp: () => window.calls.push('whatsapp') }
+      window.Android = { loadContacts: () => window.calls.push('contacts'), copy: (t) => window.calls.push('copy ' + t), openWhatsApp: () => window.calls.push('whatsapp'), postStatus: (...a) => { window.calls.push(['status', ...a]); return !window.noWhatsApp } }
     })
   }
   const page = await ctx.newPage()
@@ -224,7 +228,7 @@ test('while sending: progress, pause, resume, stop with two taps; settings; log 
   await link(page, 'Back').click()
   await link(page, 'Settings').click()
   await button(page, 'Automatic').click()
-  await see(page, 'Today: up to 100 people who wrote to you before, and 20 who never did')
+  await see(page, 'Today: up to 250 people who wrote to you before, and 20 who never did')
   await shot(page, '12-automatic')
   await button(page, 'Set it myself').click()
   await button(page, '2 min').click()
@@ -286,7 +290,7 @@ test('the key: missing or wrong is explained and tried once; the right one leave
 
 test('on a small phone every button has its icon, and every icon can be seen, on every screen', async () => {
   const ctx = await browser.newContext({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true })
-  await ctx.addInitScript(() => { window.Android = { loadContacts () {}, copy () {}, openWhatsApp () {} } })
+  await ctx.addInitScript(() => { window.Android = { loadContacts () {}, copy () {}, openWhatsApp () {}, postStatus () {} } })
   const page = await ctx.newPage()
   const open = async (srv, screen = '') => { await page.goto('about:blank'); await page.goto(`http://127.0.0.1:${srv.port}/?key=testkey#${screen}`); await page.locator('h1').first().waitFor(); await pause(400) }
   const problems = []
@@ -328,4 +332,266 @@ test('on a small phone every button has its icon, and every icon can be seen, on
   await srv.api('/api/bulk/pause', {}); await open(srv, 'sending'); await look('paused')
   await ctx.close()
   assert.deepEqual([...new Set(problems)], [])
+})
+
+// ---------- voice notes ----------
+
+test('a voice note is recorded, played back, and arrives as a real Ogg Opus file with its length and waveform', async () => {
+  const srv = await linkedServer({ env: FAST, contacts: PEOPLE })
+  const page = await phone(srv, '?key=testkey#new')
+  await page.getByLabel('Message').fill('Not with a voice note')
+  await button(page, 'Voice note').click()
+  await see(page, 'Recording')
+  await button(page, 'Cancel').click()
+  await button(page, 'Voice note').click()
+  await see(page, '0:02')
+  await shot(page, '13-recording')
+  assert.ok(await button(page, 'Review before sending').isDisabled())
+  await button(page, 'Stop').click()
+  await page.getByLabel('Your voice note').waitFor()
+  assert.equal(await page.getByLabel('Message').count(), 0, 'WhatsApp has no voice notes with text')
+  await see(page, 'goes on its own')
+  await shot(page, '14-voice')
+  await button(page, 'Everyone').click()
+  await button(page, 'Review before sending').click()
+  await button(page, 'Send a test to my own number').click()
+  await waitFor('the voice note', () => fake.sent.length === 1)
+  const { content } = fake.sent[0]
+  assert.equal(content.ptt, true)
+  assert.ok(content.seconds >= 2 && content.seconds <= 4, 'length ' + content.seconds)
+  assert.equal(content.waveform.length, 64)
+  assert.ok(Math.max(...content.waveform) > 50, 'the fake microphone beeps')
+  const bytes = await readFile(content.audio.url)
+  assert.equal(bytes.toString('latin1', 0, 4), 'OggS')
+  assert.equal(bytes.toString('latin1', 28, 36), 'OpusHead')
+  const played = await page.evaluate(async (b64) => (await new AudioContext().decodeAudioData(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer)).duration, bytes.toString('base64'))
+  assert.ok(Math.abs(played - content.seconds) < 1, 'a player reads all of it: ' + played)
+
+  await link(page, 'Back').click()
+  await button(page, 'Remove').click()
+  assert.equal(await page.getByLabel('Message').inputValue(), 'Not with a voice note', 'the text comes back')
+  // One that was saved from WhatsApp goes as a voice note too, any other sound as a file
+  await page.setInputFiles('#document', { name: 'PTT-1.opus', mimeType: '', buffer: bytes })
+  await page.getByLabel('Your voice note').waitFor()
+  await button(page, 'Remove').click()
+  await page.setInputFiles('#document', { name: 'song.mp3', mimeType: 'audio/mpeg', buffer: Buffer.from('ID3') })
+  await see(page, 'Sent as a file')
+  await page.done()
+})
+
+test('without a microphone it says so', async () => {
+  const srv = await linkedServer({ contacts: PEOPLE })
+  const page = await phone(srv, '?key=testkey#new')
+  await page.evaluate(() => { navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('no', 'NotAllowedError') } })
+  await button(page, 'Voice note').click()
+  await see(page, /Allow the microphone/)
+  await button(page, 'Voice note').waitFor()
+  await page.done()
+})
+
+// ---------- link previews ----------
+
+test('a link in the message shows its card before sending, and people get that card', async () => {
+  const srv = await linkedServer({ env: FAST, contacts: PEOPLE })
+  const page = await phone(srv, '?key=testkey#new')
+  const pic = await picture(page)
+  const web = createServer((req, res) => {
+    if (req.url === '/pic.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(pic) }
+    res.writeHead(200, { 'content-type': 'text/html' }); res.end(req.url === '/shop' ? '<meta property="og:title" content="New &lt;stock&gt;"><meta property="og:description" content="Come and see"><meta property="og:image" content="/pic.png">' : 'x')
+  })
+  await new Promise((resolve) => web.listen(0, '127.0.0.1', resolve))
+  const url = 'http://127.0.0.1:' + web.address().port
+  await page.getByLabel('Message').fill('Look at ' + url + '/shop')
+  await button(page, 'Everyone').click()
+  await button(page, 'Review before sending').click()
+  await see(page, 'New <stock>')
+  await see(page, 'Come and see')
+  await shot(page, '15-link')
+  await page.getByLabel('These people know me and agreed to get messages').check()
+  await button(page, 'Send to 3 people').click()
+  await see(page, 'Results')
+  const { linkPreview } = fake.sent[0].content
+  assert.equal(linkPreview.title, 'New <stock>')
+  assert.equal(linkPreview.jpegThumbnail.toString('latin1', 0, 2), '\xff\xd8', 'a small JPEG, whatever the page had')
+
+  await link(page, 'New message').click()
+  await page.getByLabel('Message').fill('Look at ' + url + '/none')
+  await button(page, 'Everyone').click()
+  await button(page, 'Review before sending').click()
+  await see(page, 'has no preview')
+  web.close()
+  await page.done()
+})
+
+// ---------- Status ----------
+
+test('in the Android app the message can go to his Status too: WhatsApp opens with it, and nothing is sent by the app', async () => {
+  const srv = await linkedServer({ env: FAST, contacts: PEOPLE })
+  const page = await phone(srv, '?key=testkey#new', { inApp: true })
+  const status = () => page.evaluate(() => window.calls.filter((c) => c[0] === 'status'))
+  const review = async () => { await button(page, 'Review before sending').click(); await see(page, 'Check before sending') }
+  await page.getByLabel('Message').fill('New stock is in')
+  await page.getByLabel(/^Link/).fill('yourshop.invalid/new')
+  await button(page, 'Everyone').click()
+  await review()
+  await see(page, 'Choose My status there')
+  await button(page, 'Post to my Status too').click()
+  assert.deepEqual(await status(), [['status', 'New stock is in\n\nhttps://yourshop.invalid/new', '', '']])
+  assert.equal(fake.sent.length, 0)
+  await shot(page, '19-status')
+
+  await link(page, 'Back').click()
+  await page.setInputFiles('#visual', { name: 'stock.png', mimeType: 'image/png', buffer: await picture(page) })
+  await page.getByAltText('Your photo').waitFor()
+  await review()
+  await button(page, 'Post to my Status too').click()
+  const [, text, id, type] = (await status())[1]
+  assert.deepEqual([text, type], ['New stock is in\n\nhttps://yourshop.invalid/new', 'image/jpeg'])
+  assert.match(id, /^[0-9a-f]{16}$/)
+  await page.evaluate(() => { window.noWhatsApp = true })
+  await button(page, 'Post to my Status too').click()
+  await see(page, 'WhatsApp is not on this phone')
+
+  // A Status has no files, and one person's own message is not for everybody
+  await link(page, 'Back').click()
+  await button(page, 'Remove').click()
+  await page.setInputFiles('#document', { name: 'list.pdf', mimeType: 'application/pdf', buffer: Buffer.from('x') })
+  await see(page, 'list.pdf')
+  await review()
+  assert.equal(await button(page, 'Post to my Status too').count(), 0)
+  await link(page, 'Back').click()
+  await button(page, 'Remove').click()
+  await page.getByLabel(/^Link/).fill('')
+  await button(page, 'CSV file').click()
+  await page.setInputFiles('#csv', { name: 'list.csv', mimeType: 'text/csv', buffer: Buffer.from('03005550001,Ali you owe 500') })
+  await see(page, 'list.csv')
+  await review()
+  await button(page, 'Post to my Status too').click()
+  assert.equal((await status()).at(-1)[1], 'New stock is in')
+  await page.done()
+
+  const laptop = await phone(srv, '?key=testkey#new')
+  await laptop.getByLabel('Message').fill('x')
+  await button(laptop, 'Everyone').click()
+  await button(laptop, 'Review before sending').click()
+  await see(laptop, 'Check before sending')
+  assert.equal(await button(laptop, 'Post to my Status too').count(), 0, 'only where WhatsApp is on the same phone')
+  await laptop.done()
+})
+
+// ---------- today's limit ----------
+
+test("when today's limit is reached the screen says it stopped and when it carries on; numbers not on WhatsApp are counted", async () => {
+  const srv = await linkedServer({ env: { BULK_GAP_SECONDS: '0', BULK_PER_DAY: '1' }, contacts: PEOPLE })
+  fake.notOnWhatsApp = ['923005550003']
+  let go
+  fake.check = () => new Promise((resolve) => { go = resolve })
+  await srv.api('/api/bulk/start', { phones: PEOPLE.map((p) => p.id.split('@')[0]), message: 'Eid sale', agreed: true })
+  const page = await phone(srv, '?key=testkey#sending')
+  await page.getByRole('heading', { name: 'Checking numbers' }).waitFor()
+  await see(page, '3 numbers to check')
+  await waitFor('the check', () => go)
+  go()
+  await page.getByRole('heading', { name: 'Done for today' }).waitFor()
+  await see(page, /carries on by itself .*(day).*\d:\d\d/)
+  await see(page, '1 number is not on WhatsApp')
+  await shot(page, '16-today')
+  await link(page, 'Hide').click()
+  await see(page, 'Done for today')
+  await srv.api('/api/bulk/stop', {})
+  await page.done()
+})
+
+test('5,000 people who wrote take about 2 days, not a week; while it waits for results the screen says what for', async () => {
+  const srv = await linkedServer({ env: { BULK_GAP_SECONDS: '', BULK_PER_DAY: '' }, contacts: PEOPLE })
+  const page = await phone(srv, '?key=testkey')
+  await see(page, 'WhatsApp linked')
+  const state = await srv.state()
+  const show = async (bulk) => {
+    await page.route('**/api/state', (r) => r.fulfill({ json: { ...state, bulk: { id: 'x', createdAt: Date.now(), status: 'running', error: null, text: 'Eid', total: 5000, sent: 0, read: 0, delivered: 0, failed: 0, invalid: 0, checking: 0, recent: [], problems: [], leftFresh: 0, left: 5000, leftToday: 1, resumesAt: null, proof: null, ...bulk } } }))
+    await page.goto(`http://127.0.0.1:${srv.port}/#sending`)
+  }
+  await show({})
+  await see(page, 'about 2 days if it goes well left')
+  await page.unroute('**/api/state')
+  await show({ sent: 300, left: 4700, leftToday: 0, night: true, resumesAt: new Date(2027, 0, 1, 9).getTime() })
+  await page.getByRole('heading', { name: 'Stopped for the night' }).waitFor()
+  await see(page, 'carries on by itself Friday')
+  await shot(page, '18-night')
+  await page.unroute('**/api/state')
+  await show({ sent: 100, delivered: 70, left: 4900, resumesAt: Date.now() + 8e7, proof: { arrived: 70, needed: 80 } })
+  await page.getByRole('heading', { name: 'Waiting for results' }).waitFor()
+  await see(page, '70 of 80')
+  await shot(page, '17-results')
+  await page.done()
+})
+
+// ---------- other phones ----------
+
+test('on small, short and large-letter phones nothing is cut off, and nothing covers what he types in', async () => {
+  const problems = []
+  const long = [...PEOPLE, { id: jid('923005550004'), name: 'MuhammadAbdulRahmanSiddiquiWholesaleTraders Rawalpindi' }]
+  const [login, home, busy] = [await startServer(), await linkedServer({ contacts: long }), await linkedServer({ env: SLOW, contacts: long })]
+  await busy.api('/api/bulk/start', { phones: long.map((p) => p.id.split('@')[0]), message: 'Eid sale starts tomorrow morning at nine https://yourshop.pk/a-very-long-address-without-spaces', agreed: true })
+  await busy.until('one sent', (s) => s.bulk.sent === 1)
+  // 320 by 300: a small phone with the keyboard open. 1.3: Android's largest letters in Settings
+  for (const [width, height, zoom] of [[320, 568, 1], [320, 300, 1], [360, 740, 1.3], [640, 320, 1], [800, 1200, 1]]) {
+    const ctx = await browser.newContext({ viewport: { width, height }, isMobile: true, hasTouch: true })
+    const page = await ctx.newPage()
+    for (const [srv, screen] of [[login, ''], [home, ''], [home, 'new'], [home, 'pick'], [home, 'contacts'], [home, 'import'], [home, 'settings'], [busy, ''], [busy, 'sending'], [busy, 'settings']]) {
+      await page.goto('about:blank')
+      await page.goto(`http://127.0.0.1:${srv.port}/?key=testkey#${screen}`)
+      await page.locator('h1').first().waitFor()
+      if (screen !== '' || srv !== login) await pause(150) // the contacts
+      problems.push(...await page.evaluate(([where, zoom]) => {
+        const found = []
+        const say = (e, what) => found.push(`${where}: "${(e.textContent || e.id).trim().slice(0, 40)}" ${what}`)
+        if (zoom > 1) for (const [e, size] of [...document.querySelectorAll('body *')].map((e) => [e, parseFloat(getComputedStyle(e).fontSize)])) e.style.fontSize = size * zoom + 'px'
+        if (document.documentElement.scrollWidth > innerWidth) say(document.body, 'is wider than the screen')
+        for (const e of document.querySelectorAll('button, a, label, b, span, p, h1, input, textarea')) {
+          if (e.closest('.sr') || e.closest('[hidden]') || e.matches('.sr')) continue
+          const r = e.getBoundingClientRect()
+          if (r.width && (r.left < -1 || r.right > innerWidth + 1)) say(e, 'goes off the side')
+          if (e.matches('button, .btn, .btn-2, .nav a') && e.scrollWidth > e.clientWidth + 1) say(e, 'does not fit its button')
+        }
+        for (const e of document.querySelectorAll('main input:not(.sr):not([type=checkbox]), main textarea')) {
+          e.focus({ preventScroll: true })
+          e.scrollIntoView({ block: 'nearest' })
+          const r = e.getBoundingClientRect()
+          const top = document.elementFromPoint(r.left + r.width / 2, Math.min(r.bottom - 6, innerHeight - 1))
+          if (top !== e) say(e, 'is covered by "' + (top?.textContent || '').trim().slice(0, 30) + '"')
+        }
+        return found
+      }, [`${width}x${height} x${zoom} ${srv === login ? 'login' : screen || 'home'}`, zoom]))
+    }
+    await ctx.close()
+  }
+  assert.deepEqual([...new Set(problems)], [])
+})
+
+// Set OLD_CHROME to a Chrome 74 program (what Android 10 came with) to see it run there too: DESIGN.md, section 8
+test('the screens in the Android app are written so that phones with an old browser inside can read them', async () => {
+  const { packScreens } = await import('../android/screens.mjs')
+  const dir = await mkdtemp(join(tmpdir(), 'screens-'))
+  await packScreens(dir)
+  const js = await readFile(join(dir, 'app.js'), 'utf8')
+  assert.ok(!/\?\.[a-z[(]|\?\?|^import /im.test(js.replace(/"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`/g, '')), 'newer JavaScript is left')
+  assert.ok(!/\.text\(\)/.test(js.replace(/new Response\([^)]*\)\.text\(\)/g, '')), 'File.text() came with Chrome 76')
+  const css = await readFile(join(dir, 'styles.css'), 'utf8')
+  assert.ok(!/:has\(|:is\(|\bmin\(|\bmax\(|inset:/.test(css), 'newer CSS is left')
+
+  // Before Chrome 84, `gap` did nothing between things in a row. Without it they must still have room.
+  const srv = await linkedServer({ contacts: PEOPLE })
+  const page = await phone(srv, '?key=testkey#new')
+  await see(page, 'New message')
+  const rooms = () => page.evaluate(() => [...document.querySelectorAll('.stack, .btn, .btn-2, .field, .bar, .actions, .pickrow')].map((e) => {
+    const [a, b] = [...e.children].filter((c) => !c.matches('.sr')).map((c) => c.getBoundingClientRect())
+    return b ? Math.round(Math.max(b.top - a.bottom, b.left - a.right)) : null
+  }))
+  const before = await rooms()
+  await page.addStyleTag({ content: '* { row-gap: 0 !important; column-gap: 0 !important }' })
+  await page.evaluate(() => document.documentElement.classList.add('no-gap'))
+  assert.ok(before.some((n) => n >= 8))
+  for (const [i, n] of (await rooms()).entries()) if (before[i] >= 4) assert.ok(n >= before[i] - 1, `${i}: ${n} instead of ${before[i]}`)
+  await page.done()
 })

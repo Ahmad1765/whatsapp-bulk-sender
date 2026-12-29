@@ -11,7 +11,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
-import makeWASocket, { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason, Browsers, jidNormalizedUser } from 'baileys'
+import makeWASocket, { useMultiFileAuthState, fetchLatestBaileysVersion, DEFAULT_CONNECTION_CONFIG, DisconnectReason, Browsers, jidNormalizedUser } from 'baileys'
 import pino from 'pino'
 import QRCode from 'qrcode'
 
@@ -26,6 +26,7 @@ const PORT = Number(process.env.PORT || 3000)
 const HOST = process.env.HOST || '0.0.0.0'
 const PUBLIC_URL = String(process.env.PUBLIC_URL || '').replace(/\/+$/, '')
 const MINUTE = 60 * 1000
+const DAY = 24 * 60 * MINUTE
 const envNumber = (name, fallback) => { const n = Number(process.env[name]); return process.env[name] && n >= 0 ? n : fallback }
 // Between one person and the next, and the most in a day. Settings can change them, to one of these.
 // auto: the daily limit follows how people take the messages (see nextLimit), and gap and perDay are not used.
@@ -34,8 +35,14 @@ const GAPS = [10, 30, 60, 120]
 const PER_DAY = [50, 100, 200, 500, 1000]
 // People who never wrote to the account have their own small limit: WhatsApp restricts numbers that start many new
 // chats, and others report it after 15 to 50 a day. People who wrote before are not new chats.
-const AUTO = { gap: 10, known: { first: 100, least: 50, most: 1000 }, fresh: { first: 20, least: 10, most: 50 } }
+const AUTO = { gap: 10, known: { first: 250, least: 50, most: 2500 }, fresh: { first: 20, least: 10, most: 50 } }
+const ANSWER_TIME = 10 * MINUTE // between one step of the limit and the next, so STOPs and refusals can come in
+const PROOF_TIME = 2 * 60 * MINUTE // how long it waits, awake, for enough of them to arrive
+// No messages at night, by this phone's clock: people who are woken up report the number
+const QUIET = process.env.BULK_QUIET_HOURS === 'off' ? null : { from: 23 * 60 + 30, to: 6 * 60, text: '11:30 pm to 6 am' } // in minutes
 const BULK_MAX_ROWS = 10000
+const CHECK_AT_ONCE = 50 // numbers in one question to WhatsApp whether they exist, one question every CHECK_GAP
+const CHECK_GAP = 3000
 const BULK_FAILS_IN_A_ROW = 3 // then something is wrong, so it pauses instead of failing for everyone
 const logger = pino({ level: 'silent' })
 
@@ -55,14 +62,18 @@ let contacts = new Map() // phone -> { name, file or device: came from a contact
 let contactsRev = Date.now() // goes up with every change, so the app knows when to load the list again
 let bulk = null // the current or last bulk send: { id, createdAt, status, error, rows: [{ phone, text, status, error }] }
 // Today, for the account `me`: messages sent (fresh: to new people), how many arrived, how many replied STOP, whether
-// it had to stop, and the automatic limits
-const newDay = (day, limit, freshLimit, me) => ({ day, limit, freshLimit, me, count: 0, fresh: 0, delivered: 0, stops: 0, trouble: false })
-let bulkDay = newDay('', AUTO.known.first, AUTO.fresh.first, null)
+// it had to stop, and the automatic limits. A day is 24 hours from its first message (since): with the calendar's day, a
+// send that reached the limit at 23:50 got a second full limit at midnight.
+const newDay = (limit, freshLimit, me) => ({ since: 0, limit, freshLimit, me, count: 0, fresh: 0, delivered: 0, stops: 0, trouble: false })
+let bulkDay = newDay(AUTO.known.first, AUTO.fresh.first, null)
+let otherDays = {} // account -> its day, so logging in to another one and back is not a way around the limit
 let lockUntil = 0 // WhatsApp lets this account start no new chats until then
 let quotaLeft = Infinity // messages to new people WhatsApp still allows, for accounts where it sets a number
 let reconnectIn = 2000
-let known = new Set() // numbers that have written to this account: they get a send first
+let known = new Map() // numbers that have written to this account -> when last, in seconds: they get a send first
 let bulkLastAt = 0
+let checkedAt = 0 // when WhatsApp was last asked which numbers exist
+let tokensRead = -1 // the login (loginId) whose saved contact tokens were read
 let bulkFails = 0 // in a row
 let paceChosen = false // set in Settings, so it is saved
 let optOuts = new Set() // numbers that replied STOP
@@ -105,13 +116,17 @@ async function connect() {
     const { state: auth, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
     const mine = loginId
     let codeSent = false
-    // WhatsApp refuses (error 405) a version that is too old, so the current one is looked up each time.
+    const save = () => {
+      credsSaved = credsSaved.then(() => mine === loginId && saveCreds()).catch(e => console.error('login not saved', e?.message))
+    }
+    // WhatsApp refuses (error 405) a version that is too old, so a new login looks up the current one. It then keeps that
+    // one until it is refused: others saw WhatsApp remove the device when it came back with another version.
     // If the lookup fails, this is the version that came with the library.
-    const { version } = await Promise.race([fetchLatestBaileysVersion(), new Promise(r => setTimeout(r, 8000, {}))])
+    auth.creds.waVersion ??= (await Promise.race([fetchLatestBaileysVersion(), new Promise(r => setTimeout(r, 8000, DEFAULT_CONNECTION_CONFIG))])).version
     const s = makeWASocket({
       auth,
       logger,
-      ...(version && { version }),
+      version: auth.creds.waVersion,
       browser: Browsers.macOS('Chrome'),
       markOnlineOnConnect: false,
       syncFullHistory: false,
@@ -120,9 +135,7 @@ async function connect() {
     sock = s
     if (wa.connection === 'disconnected') wa.connection = 'starting'
 
-    s.ev.on('creds.update', () => {
-      credsSaved = credsSaved.then(() => mine === loginId && saveCreds()).catch(e => console.error('login not saved', e?.message))
-    })
+    s.ev.on('creds.update', save)
     s.ev.on('messages.upsert', onIncoming)
     s.ev.on('messages.update', onStatus)
     s.ev.on('message-capping.update', setQuota)
@@ -166,21 +179,26 @@ async function connect() {
         reconnectIn = 2000
         setAccount(wa.me)
         askLimits(s)
+        readTokens(auth.keys)
         console.log('Linked as', wa.me)
       }
 
       if (connection === 'close') {
-        const code = lastDisconnect?.error?.output?.statusCode
+        const error = lastDisconnect?.error
+        // The network can refuse with 401 or 403 too. Only from WhatsApp itself do they mean logged out or banned.
+        const code = error?.message?.startsWith('WebSocket Error') ? DisconnectReason.timedOut : error?.output?.statusCode
+        const why = error?.data?.attrs?.type || code
+        console.log('Connection closed', why, 'version', auth.creds.waVersion.join('.'))
         sock = null
+        if (code === 405) { delete auth.creds.waVersion; save() }
         if (code === DisconnectReason.restartRequired) {
           // What WhatsApp sends right after the code or QR is accepted: connect again to finish
           Object.assign(wa, { linking: null, finishing: true, pairingCode: null, qr: null, connection: 'starting' })
           setTimeout(connect, 500)
         } else if (code === DisconnectReason.loggedOut) {
-          console.log('WhatsApp logged this device out')
           pauseBulk('WhatsApp was logged out. Log in again, then tap Resume.')
           forgetWhatsAppContacts()
-          await stopLinking(wa.linking || wa.finishing ? 'WhatsApp did not accept the login. Try again.' : 'WhatsApp logged the app out. Log in again to continue.')
+          await stopLinking(wa.linking || wa.finishing ? 'WhatsApp did not accept the login. Try again.' : `WhatsApp logged the app out (${why}). Log in again to continue.`)
         } else if (REFUSED[code]) {
           // Trying again and again would only make it worse. The login is kept, for when the ban is over.
           pauseBulk(REFUSED[code])
@@ -213,18 +231,21 @@ const LINK_FOR = 10 * MINUTE // how long one code is kept working
 // When the program starts: carry on with the saved login. If Android closed the app while he was typing the code,
 // that code carries on too.
 async function resume() {
-  const file = join(AUTH_DIR, 'creds.json')
-  if (!existsSync(file)) return
+  if (!existsSync(AUTH_DIR)) return
   try {
-    const { me, pairingCode, account } = JSON.parse(await readFile(file, 'utf8'))
+    // Read by the library: if the app was closed while saving, it takes the copy from before that
+    const { me, pairingCode, account } = (await useMultiFileAuthState(AUTH_DIR)).state.creds
     if (!account) {
-      linkSince = (await stat(file)).mtimeMs
-      if (!pairingCode || !me?.id || Date.now() - linkSince > LINK_FOR) return stopLinking(null) // nothing to carry on with
+      if (!pairingCode || !me?.id) return stopLinking(null) // nothing to carry on with
+      const file = join(AUTH_DIR, 'creds.json')
+      linkSince = (await stat(existsSync(file) ? file : file + '.bak')).mtimeMs
+      if (Date.now() - linkSince > LINK_FOR) return stopLinking(null)
       wa = { ...blankWa(), connection: 'pairing', linking: 'code', phone: userOf(me.id), pairingCode }
     }
   } catch (e) {
     console.error('Could not read the saved login:', e?.message)
-    return stopLinking(null)
+    wa.error = 'Could not read the saved login. Close the app and open it again. If this stays, log in again.' // not removed: it may be readable next time
+    return
   }
   connect()
 }
@@ -383,8 +404,8 @@ const uploaded = {
   set: (key, value) => { uploads.set(key, { value, at: Date.now() }) }
 }
 
-// Only what every phone can show opens as a photo or a video. The rest goes as a file.
-const kindOf = (type) => type === 'image/jpeg' ? 'image' : ['video/mp4', 'video/3gpp'].includes(type) ? 'video' : 'file'
+// Only what every phone can show opens as a photo or a video, and only Ogg plays as a voice note. The rest goes as a file.
+const kindOf = (type) => type === 'image/jpeg' ? 'image' : type === 'audio/ogg' ? 'voice' : ['video/mp4', 'video/3gpp'].includes(type) ? 'video' : 'file'
 
 async function receiveMedia(req) {
   const type = String(req.headers['content-type'] || '').split(';')[0].toLowerCase()
@@ -421,15 +442,17 @@ function readMedia(raw) {
   if (!file) throw httpError(400, 'Add the photo, video or file again')
   const number = (n) => Number.isFinite(n) && n > 0 ? Math.round(n) : undefined
   const thumb = typeof raw.thumb === 'string' && raw.thumb.length < 60000 ? raw.thumb : undefined
-  return { ...file, thumb, width: number(raw.width), height: number(raw.height), seconds: number(raw.seconds) }
+  const waveform = Array.isArray(raw.waveform) && raw.waveform.length === 64 ? raw.waveform.map(n => Math.min(100, Math.max(0, Number(n) || 0))) : undefined
+  return { ...file, thumb, waveform, width: number(raw.width), height: number(raw.height), seconds: number(raw.seconds) }
 }
 
-function contentOf(text, media) {
-  if (!media) return { text }
-  const { kind, type, name, thumb, width, height, seconds } = media
+function contentOf(text, media, preview) {
+  if (!media) return { text, linkPreview: preview && firstLink(text) === preview.link ? cardOf(preview) : null }
+  const { kind, type, name, thumb, waveform, width, height, seconds } = media
   const url = join(MEDIA_DIR, media.id)
   const caption = text || undefined
   if (kind === 'file') return { document: { url }, mimetype: type, fileName: name, caption }
+  if (kind === 'voice') return { audio: { url }, ptt: true, mimetype: 'audio/ogg; codecs=opus', seconds, waveform: waveform && Uint8Array.from(waveform) }
   const shared = { mimetype: type, caption, width, height, jpegThumbnail: thumb && Buffer.from(thumb, 'base64') }
   return kind === 'image' ? { image: { url }, ...shared } : { video: { url }, seconds, ...shared }
 }
@@ -444,6 +467,62 @@ function readLink(raw) {
   return link
 }
 
+// ---------- the card under a link: title, text and a small picture ----------
+
+// The library needs extra packages for this that the phone can't run. The screens make the picture small.
+const firstLink = (text) => /(?:https?:\/\/|www\.)[^\s<>"]+/i.exec(text)?.[0].replace(/[.,;:!?)\]'*_~،۔؟]+$/, '') || null
+const cardOf = ({ link, title, description, thumb }) => ({ 'canonical-url': link, 'matched-text': link, title, description, jpegThumbnail: thumb && Buffer.from(thumb, 'base64') })
+
+function readPreview(raw) {
+  if (typeof raw?.link !== 'string' || typeof raw.title !== 'string') return null
+  return { link: raw.link.slice(0, 2000), title: raw.title.slice(0, 300), description: String(raw.description || '').slice(0, 500), thumb: typeof raw.thumb === 'string' && raw.thumb.length < 60000 ? raw.thumb : undefined }
+}
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+const plain = (html) => String(html || '').replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(\w+));/gi, (all, d, x, name) => {
+  const code = d ? Number(d) : parseInt(x, 16)
+  return name ? ENTITIES[name.toLowerCase()] ?? all : code <= 0x10ffff ? String.fromCodePoint(code) : all
+}).replace(/\s+/g, ' ').trim()
+
+// At most `most` bytes: a page is cut there, as what matters is at its top; a picture that is larger is left out
+async function download(url, most, cut) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { accept: '*/*', 'user-agent': 'Mozilla/5.0 (compatible; LinkPreview)' } })
+  if (!res.ok || !res.body) throw new Error('answered ' + res.status)
+  const chunks = []
+  let size = 0
+  for await (const c of res.body) {
+    chunks.push(c)
+    if ((size += c.length) > most) { if (cut) break; throw new Error('too large') }
+  }
+  return { url: res.url, type: String(res.headers.get('content-type') || '').split(';')[0], body: Buffer.concat(chunks) }
+}
+
+// null: this page has no card, or can't be reached. The message then goes with just the link.
+async function previewOf(link) {
+  try {
+    const page = await download(/^www\./i.test(link) ? 'https://' + link : link, 1024 * 1024, true)
+    const html = page.body.toString('utf8')
+    const meta = {}
+    for (const [tag] of html.matchAll(/<meta\s[^>]*>/gi)) {
+      const at = Object.fromEntries([...tag.matchAll(/([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g)].map(m => [m[1].toLowerCase(), m[2] ?? m[3] ?? m[4]]))
+      const name = String(at.property || at.name || '').toLowerCase()
+      if (at.content && !meta[name]) meta[name] = plain(at.content)
+    }
+    const title = meta['og:title'] || meta['twitter:title'] || plain(/<title[^>]*>([^<]*)</i.exec(html)?.[1])
+    if (!title) return null
+    let image = null
+    try {
+      const picture = meta['og:image'] || meta['og:image:url'] || meta['twitter:image']
+      const file = picture && await download(new URL(picture, page.url), 5 * 1024 * 1024)
+      if (file && /^image\/[\w.+-]+$/.test(file.type)) image = `data:${file.type};base64,${file.body.toString('base64')}`
+    } catch (e) { console.error('no picture for the link', e?.message) }
+    return { link, title, description: meta['og:description'] || meta.description || '', image }
+  } catch (e) {
+    console.error('no preview for the link', e?.message)
+    return null
+  }
+}
+
 // ---------- bulk sending: a CSV of numbers and messages, one person at a time ----------
 
 const BULK_FILE = join(DATA_DIR, 'bulk.json')
@@ -453,8 +532,9 @@ async function loadBulk() {
   try {
     const saved = JSON.parse(await readFile(BULK_FILE, 'utf8'))
     bulk = saved.bulk || null
-    bulkDay = { ...bulkDay, ...saved.day }
-    known = new Set(saved.known || [])
+    bulkDay = { ...bulkDay, since: saved.lastAt || 0, ...saved.day } // up to 1.8 a day had no `since`
+    otherDays = saved.otherDays || {}
+    known = new Map((saved.known || []).map(k => Array.isArray(k) ? k : [k, 0])) // up to 1.9 only the number
     lockUntil = saved.lockUntil || 0
     bulkLastAt = saved.lastAt || 0
     optOuts = new Set(saved.optOuts || [])
@@ -468,7 +548,7 @@ async function loadBulk() {
   }
 }
 
-const saveBulk = saver(BULK_FILE, () => ({ bulk, day: bulkDay, lastAt: bulkLastAt, optOuts: [...optOuts], known: [...known], lockUntil, ...(paceChosen && { pace }) }))
+const saveBulk = saver(BULK_FILE, () => ({ bulk, day: bulkDay, otherDays, lastAt: bulkLastAt, optOuts: [...optOuts], known: [...known], lockUntil, ...(paceChosen && { pace }) }))
 
 // Rows of cells. Handles quotes, line breaks inside quotes, and Excel's semicolon or tab files.
 function parseCsv(raw) {
@@ -495,6 +575,7 @@ function parseCsv(raw) {
 }
 
 function cleanPhone(raw) {
+  raw = raw.replace(/[\u0660-\u0669\u06f0-\u06f9]/g, c => c.charCodeAt(0) & 15) // Arabic and Urdu digits
   if (/\de\+?\d/i.test(raw)) throw new Error('Excel shortened this number. Format the column as Text, type it again and save.')
   const d = raw.replace(/\D/g, '')
   // Excel drops the first 0 of 0300 1234567, which would otherwise look like a foreign number
@@ -503,7 +584,8 @@ function cleanPhone(raw) {
 
 // People picked from the contacts get the message for everyone. In a CSV, column 1 is the number and column 2
 // that person's own message; if it is empty, they get the message for everyone.
-function readBulk({ phones, csv, message, link, media }) {
+function readBulk({ phones, csv, message, link, media: rawMedia }) {
+  const media = readMedia(rawMedia)
   const everyone = String(message || '').trim()
   const extra = readLink(link)
   const rows = []
@@ -519,27 +601,50 @@ function readBulk({ phones, csv, message, link, media }) {
     if (i === 0 && !/\d/.test(first)) return // the header
     try {
       const phone = cleanPhone(first)
-      const text = [((cells[1] || '').trim() || everyone).slice(0, 4000), extra].filter(Boolean).join('\n\n')
+      const own = (cells[1] || '').trim() || everyone
+      if (own.length > 4000) throw new Error('This message is longer than 4,000 characters')
+      const text = [own, extra].filter(Boolean).join('\n\n')
+      if (text && media?.kind === 'voice') throw httpError(400, VOICE_ALONE)
       if (!text && !media) throw new Error('No message for this number')
       if (optOuts.has(phone)) { optedOut++; return }
       if (seen.has(phone + text)) { duplicates++; return }
       seen.add(phone + text)
       rows.push({ phone, text, status: 'waiting' })
-    } catch (e) { bad.push({ row: i + 1, value: first.slice(0, 40), why: e.message }) }
+    } catch (e) {
+      if (e.message === VOICE_ALONE) throw e
+      bad.push({ row: i + 1, value: first.slice(0, 40), why: e.message })
+    }
   })
   if (picked.length && !everyone && !extra && !media) throw httpError(400, 'Write a message, or add a photo, video, file or link')
-  rows.sort((a, b) => known.has(b.phone) - known.has(a.phone)) // people who write to him first: they are the least likely to report it
+  // People who write to him first, the latest before the rest: they are the most likely to be there and the least to report it
+  const rank = (r) => known.has(r.phone) ? known.get(r.phone) + 1 : 0
+  rows.sort((a, b) => rank(b) - rank(a))
   if (rows.length > BULK_MAX_ROWS) throw httpError(400, `That is ${rows.length} messages. The most in one go is ${BULK_MAX_ROWS}.`)
-  return { rows, bad, duplicates, optedOut }
+  return { rows, bad, duplicates, optedOut, media }
 }
+const VOICE_ALONE = 'A voice note goes on its own. Remove the text and the link, also from the CSV file, or remove the voice note.'
 
 const bulkActive = () => ['running', 'paused'].includes(bulk?.status)
-const today = () => new Date(Date.now()).toDateString()
+
+const wellReceived = ({ count, delivered, stops, trouble }) => !trouble && delivered >= count * 0.8 && stops <= count * 0.02
+
+// The limit for people who wrote before was used up: did it go well? Then it doubles right away, not only tomorrow.
+const limitUsed = () => pace.auto && bulkDay.limit < AUTO.known.most && bulkDay.count > 0 && bulkDay.count - bulkDay.fresh >= bulkDay.limit
+function growLimit() {
+  if (!limitUsed() || !wellReceived(bulkDay) || Date.now() - bulkLastAt < ANSWER_TIME) return
+  bulkDay.limit = Math.min(AUTO.known.most, bulkDay.limit * 2)
+}
+
+// What it waits for before the next step, or null
+function proofNeeded(b) {
+  if (b.status !== 'running' || !limitUsed() || bulkDay.trouble || Date.now() - bulkLastAt > PROOF_TIME || !b.rows.some(r => r.status === 'waiting' && known.has(r.phone))) return null
+  return { arrived: bulkDay.delivered, needed: Math.ceil(bulkDay.count * 0.8) }
+}
 
 // Tomorrow's automatic limits. A bad day halves both. After a good day, each one that was used up grows.
 function nextDay({ limit, freshLimit, count, fresh, delivered, stops, trouble, me }) {
   const bad = trouble || (count >= 30 && (delivered < count * 0.5 || stops > count * 0.03))
-  const good = !bad && delivered >= count * 0.8 && stops <= count * 0.02
+  const good = !bad && wellReceived({ count, delivered, stops, trouble })
   if (bad) {
     limit = Math.max(AUTO.known.least, Math.round(limit / 2))
     freshLimit = Math.max(AUTO.fresh.least, Math.round(freshLimit / 2))
@@ -547,12 +652,15 @@ function nextDay({ limit, freshLimit, count, fresh, delivered, stops, trouble, m
     if (count - fresh >= limit * 0.8) limit = Math.min(AUTO.known.most, limit * 2)
     if (fresh >= freshLimit * 0.8) freshLimit = Math.min(AUTO.fresh.most, freshLimit + 10)
   }
-  return newDay(today(), limit, freshLimit, me)
+  return newDay(limit, freshLimit, me)
 }
 
 // The gap and the limit in use now
 function paceNow() {
-  if (bulkDay.day !== today()) bulkDay = nextDay(bulkDay)
+  if (bulkDay.since && Math.abs(Date.now() - bulkDay.since) >= DAY) { // or the phone's clock was set back
+    bulkDay = nextDay(bulkDay)
+    if (online()) askLimits(sock) // WhatsApp's own number of new chats may be new too
+  }
   return pace.auto ? { gap: AUTO.gap, perDay: bulkDay.limit } : pace
 }
 // How many more can go today: to people who wrote before, and to new people. With a limit he set himself, it is one number for all.
@@ -563,16 +671,61 @@ function leftNow() {
 }
 const bulkLeftToday = () => leftNow().known
 
-// The next person who can still get it today
+// The first moment from `time` on that is not at night
+function daytime(time) {
+  const d = new Date(time)
+  const minute = d.getHours() * 60 + d.getMinutes()
+  if (!QUIET || (minute >= QUIET.to && minute < QUIET.from)) return time
+  if (minute >= QUIET.from) d.setDate(d.getDate() + 1)
+  return d.setHours(0, QUIET.to, 0, 0)
+}
+const isNight = () => daytime(Date.now()) > Date.now()
+
+// The next person who can still get it today: first someone who wrote to him, also if that was a minute ago, then new people
 function nextRow(b) {
   const left = leftNow()
-  return b.rows.find(r => r.status === 'waiting' && (optOuts.has(r.phone) || (known.has(r.phone) ? left.known : left.fresh) > 0))
+  const waiting = b.rows.filter(r => r.status === 'waiting')
+  return waiting.find(r => optOuts.has(r.phone) || (left.known > 0 && known.has(r.phone))) || (left.fresh > 0 ? waiting.find(r => !known.has(r.phone)) : undefined)
 }
+
+// Before the first message: which of these numbers are on WhatsApp? Those that aren't are out, and take no time or limit.
+async function checkNumbers(rows) {
+  const group = rows[0].alone ? rows.slice(0, 1) : rows.filter(r => !r.alone).slice(0, CHECK_AT_ONCE)
+  checkedAt = Date.now()
+  try {
+    const found = await sock.onWhatsApp(...group.map(r => r.phone))
+    if (!found) throw new Error('WhatsApp did not answer')
+    const jids = new Map(found.filter(f => f.exists).map(f => [userOf(f.jid), f.jid]))
+    // WhatsApp writes some numbers in another way (Brazil, Mexico). Which one that was is only sure when asked about alone.
+    const renamed = [...jids.keys()].some(phone => !group.some(r => r.phone === phone))
+    for (const r of group) {
+      const jid = jids.get(r.phone) || (group.length === 1 && found.find(f => f.exists)?.jid)
+      if (jid) r.jid = jid
+      else if (renamed) r.alone = true
+      else Object.assign(r, { status: 'invalid', error: 'Not on WhatsApp' })
+    }
+    bulkFails = 0
+  } catch (e) { onFailure(e) }
+}
+
+// Something went wrong before or while sending. Returns the reason to show.
+function onFailure(e) {
+  const reason = shortError(e)
+  if (reason.includes('rate-overlimit')) {
+    bulkDay.trouble = true
+    pauseBulk('WhatsApp is slowing this number down. Wait until tomorrow, then tap Resume.')
+  } else if (!offline(e) && ++bulkFails >= BULK_FAILS_IN_A_ROW) pauseBulk(`${BULK_FAILS_IN_A_ROW} tries in a row failed: ${reason}`)
+  return reason
+}
+// The connection was gone, so nothing went out. It carries on when it is back.
+const offline = (e) => e?.output?.statusCode === DisconnectReason.connectionClosed
 
 // Another number starts from the beginning: WhatsApp doesn't know it for sending much yet
 function setAccount(me) {
   if (bulkDay.me && bulkDay.me !== me) {
-    bulkDay = newDay(today(), AUTO.known.first, AUTO.fresh.first, me)
+    otherDays[bulkDay.me] = bulkDay
+    bulkDay = otherDays[me] || newDay(AUTO.known.first, AUTO.fresh.first, me)
+    delete otherDays[me]
     known.clear()
     lockUntil = 0
     quotaLeft = Infinity
@@ -606,10 +759,9 @@ function startBulk(body) {
   if (!online()) throw httpError(409, 'Log in to WhatsApp first')
   if (lockUntil > Date.now()) throw httpError(409, lockText())
   if (body.agreed !== true) throw httpError(400, 'Confirm that these people know you and agreed to get messages')
-  const { rows } = readBulk(body)
-  const media = readMedia(body.media)
+  const { rows, media } = readBulk(body)
   if (!rows.length) throw httpError(400, 'Nobody to send to')
-  bulk = { id: randomBytes(5).toString('hex'), createdAt: Date.now(), status: 'running', error: null, media, rows }
+  bulk = { id: randomBytes(5).toString('hex'), createdAt: Date.now(), status: 'running', error: null, media, preview: readPreview(body.preview), rows }
   bulkFails = 0
   saveBulk()
 }
@@ -617,62 +769,68 @@ function startBulk(body) {
 function publicBulk() {
   if (!bulk) return null
   const count = (...s) => bulk.rows.filter(r => s.includes(r.status)).length
-  const next = bulk.rows.findIndex(r => r.status === 'waiting' || r.status === 'sending')
-  const at = next < 0 ? bulk.rows.length : next
+  const next = bulk.rows.find(r => r.status === 'sending') || nextRow(bulk)
+  const latest = bulk.rows.filter(r => !['waiting', 'sending', 'invalid'].includes(r.status)).sort((a, b) => (a.at || 0) - (b.at || 0)).slice(-6)
+  const checking = bulk.rows.filter(r => r.status === 'waiting' && !r.jid).length
+  const night = isNight()
+  const proof = next || night ? null : proofNeeded(bulk)
+  const limitEnds = !next && count('waiting') && bulkDay.since ? bulkDay.since + DAY : 0
   return {
     id: bulk.id, createdAt: bulk.createdAt, status: bulk.status, error: bulk.error, total: bulk.rows.length,
     text: bulk.rows[0].text.slice(0, 200), media: bulk.media && { kind: bulk.media.kind, name: bulk.media.name }, delivered: bulk.rows.filter(r => r.ack === 'delivered').length, read: bulk.rows.filter(r => r.ack === 'read').length,
-    recent: bulk.rows.slice(Math.max(0, at - 6), at + 1).map(({ phone, status }) => ({ phone, status })),
-    sent: count('sent'), failed: count('failed'), left: count('waiting', 'sending'), leftFresh: bulk.rows.filter(r => r.status === 'waiting' && !known.has(r.phone)).length,
-    leftToday: count('sending') || nextRow(bulk) ? 1 : 0,
+    recent: [...latest, ...(next && !checking ? [next] : [])].map(({ phone, status }) => ({ phone, status })),
+    sent: count('sent'), failed: count('failed'), invalid: count('invalid'), checking, left: count('waiting', 'sending'), leftFresh: bulk.rows.filter(r => r.status === 'waiting' && !known.has(r.phone)).length,
+    leftToday: checking || ((next || proof) && !night) ? 1 : 0, // 1: the phone has to stay awake
+    proof, night,
+    resumesAt: !checking && count('waiting') && (night || limitEnds) ? daytime(Math.max(Date.now(), limitEnds)) : null, // it is night, or today's limit is used up
     problems: bulk.rows.filter(r => r.error).slice(0, 100).map(({ phone, error }) => ({ phone, error }))
   }
 }
 
-async function sendBulkRow(r, media) {
-  if (optOuts.has(r.phone)) return Object.assign(r, { status: 'skipped', error: 'Asked for no more messages' })
-  r.status = 'sending'
+async function sendBulkRow(r, { media, preview }) {
+  if (optOuts.has(r.phone) || optOuts.has(userOf(r.jid))) return Object.assign(r, { status: 'skipped', at: Date.now(), error: 'Asked for no more messages' })
+  Object.assign(r, { status: 'sending', at: Date.now() })
   bulkLastAt = Date.now()
   const isFresh = !known.has(r.phone)
   await saveBulk() // on disk before it is sent, so a restart never sends it again
-  const s = sock
-  let tried = false
   try {
-    const found = await s.onWhatsApp(r.phone)
-    if (!found) throw new Error('WhatsApp did not answer')
-    if (!found[0]?.exists) return Object.assign(r, { status: 'invalid', error: 'Not on WhatsApp' })
-    tried = true
+    bulkDay.since ||= Date.now()
     bulkDay.count++
     if (isFresh) { bulkDay.fresh++; quotaLeft-- }
-    const sent = await s.sendMessage(found[0].jid, contentOf(r.text, media))
+    const sent = await sock.sendMessage(r.jid, contentOf(r.text, media, preview))
     Object.assign(r, { status: 'sent', error: null, id: sent?.key?.id, at: Date.now() })
   } catch (e) {
-    const reason = shortError(e)
-    const slowed = reason.includes('rate-overlimit')
-    // Nothing was sent if WhatsApp refused or only the number lookup failed, so that person keeps their turn
-    if (slowed || !tried) r.status = 'waiting'
+    const reason = onFailure(e)
+    // Nothing was sent if WhatsApp refused it or the connection was gone, so that person keeps their turn
+    if (reason.includes('rate-overlimit') || offline(e)) Object.assign(r, { status: 'waiting', at: null })
     else Object.assign(r, { status: 'failed', error: reason })
-    if (slowed) bulkDay.trouble = true
-    if (slowed) pauseBulk('WhatsApp is slowing this number down. Wait until tomorrow, then tap Resume.')
-    else if (++bulkFails >= BULK_FAILS_IN_A_ROW) pauseBulk(`${BULK_FAILS_IN_A_ROW} tries in a row failed: ${reason}`)
   }
 }
 
 let bulkBusy = false
 async function bulkTick() {
   const b = bulk
-  if (bulkBusy || b?.status !== 'running' || !online() || Date.now() - bulkLastAt < paceNow().gap * 1000) return
+  if (bulkBusy || b?.status !== 'running' || !online()) return
   if (lockUntil > Date.now()) return pauseBulk(lockText())
-  if (b.rows.some(x => x.status === 'waiting') && !nextRow(b)) return // today's limit
+  const unchecked = b.rows.filter(r => r.status === 'waiting' && !r.jid)
+  const passed = (since) => Math.abs(Date.now() - since) // the phone's clock can be set back
+  if (unchecked.length ? passed(checkedAt) < CHECK_GAP : passed(bulkLastAt) < paceNow().gap * 1000) return
+  if (!unchecked.length && isNight()) return
+  if (b.rows.some(r => r.status === 'waiting' && known.has(r.phone))) growLimit()
+  if (!unchecked.length && b.rows.some(x => x.status === 'waiting') && !nextRow(b)) { // today's limit
+    bulkDay.since ||= Date.now()
+    return
+  }
   bulkBusy = true
   try {
-    const warning = warningSign(b)
+    if (unchecked.length) await checkNumbers(unchecked)
+    const warning = !unchecked.length && warningSign(b)
     if (warning) {
       bulkDay.trouble = true
       return pauseBulk(warning)
     }
-    const r = nextRow(b)
-    if (r) await sendBulkRow(r, b.media)
+    const r = !unchecked.length && nextRow(b)
+    if (r) await sendBulkRow(r, b)
     if (b.status === 'running' && !b.rows.some(x => x.status === 'waiting')) {
       b.status = 'done'
     }
@@ -711,7 +869,7 @@ function onStatus(updates) {
     const r = ack && key?.id && bulk?.rows.find(x => x.id === key.id)
     if (!r || r.ack === 'read' || r.ack === ack) continue
     bulkFails = 0
-    if (!r.ack && new Date(r.at).toDateString() === bulkDay.day) bulkDay.delivered++
+    if (!r.ack && bulkDay.since && r.at >= bulkDay.since) bulkDay.delivered++
     r.ack = ack
     changed = true
   }
@@ -726,28 +884,78 @@ async function senderOf(key) {
 }
 
 // Older messages, which come after the login: who has written to this account before
-async function onHistory({ contacts: list, messages }) {
+async function onHistory({ contacts: list, chats = [], messages }) {
   addContacts(list)
-  const keys = new Map((messages || []).filter(m => m.key && !m.key.fromMe).map(m => [m.key.remoteJid, m.key]))
+  // Not the notices WhatsApp puts in a chat itself (messageStubType). A contact token means WhatsApp doesn't see it as a new chat.
+  const wrote = [...(messages || []).filter(m => m.key && !m.key.fromMe && !m.messageStubType).map(m => [m.key.remoteJid, m.messageTimestamp]), ...chats.filter(c => c.tcToken?.length).map(c => [c.id, c.conversationTimestamp])]
+  await addKnown(wrote, new Map(chats.map(c => [c.id, c.pnJid])))
+}
+
+// wrote: [chat, when in seconds]. numbers: hidden id -> number, where WhatsApp gave it beside the chat
+async function addKnown(wrote, numbers = new Map()) {
+  const last = new Map()
+  for (const [jid, at] of wrote) last.set(jid, Math.max(last.get(jid) || 0, Number(at) || 0))
+  for (const [jid, at] of last) {
+    try { const phone = await senderOf({ remoteJid: jid, remoteJidAlt: numbers.get(jid) }); if (phone) known.set(phone, Math.max(known.get(phone) || 0, at)) } catch (e) { console.error('history', e?.message) }
+  }
+  await saveBulk().catch(() => {}) // saver() has said why
+}
+
+// The history comes only once, right after the login. For an account that is logged in already, the contact tokens saved
+// with the login also tell whose chat is not a new one.
+async function readTokens(keys) {
+  if (tokensRead === loginId) return
+  tokensRead = loginId
   try {
-    for (const key of keys.values()) { const phone = await senderOf(key); if (phone) known.add(phone) }
-    await saveBulk()
-  } catch (e) { console.error('history', e?.message) }
+    const { __index: index } = await keys.get('tctoken', ['__index'])
+    const jids = JSON.parse(Buffer.from(index?.token || '[]').toString())
+    const wrote = []
+    for (let i = 0; i < jids.length; i += 100) { // each is a file: not thousands open at once
+      const tokens = await keys.get('tctoken', jids.slice(i, i + 100))
+      wrote.push(...Object.keys(tokens).filter(jid => tokens[jid]?.token?.length).map(jid => [jid, tokens[jid].timestamp]))
+    }
+    await addKnown(wrote)
+  } catch (e) { console.error('contact tokens', e?.message) }
+}
+
+// Does this whole message mean "no more messages"? Only then: "stop by the shop" and "message kar do" are not. It lasts for
+// good, so a message that could mean something else doesn't count. No \p{...} here: the phone's Node can't read it.
+const WORDS = '(?:messages?|msgs?|sms|texts?)'
+const STOP = [
+  `(?:stop|unsubscribe)(?: it| this| these| me)?(?: (?:sending|messaging|texting|contacting))?(?: me)?(?: ${WORDS})?(?: to me)?`,
+  `(?:do not|dont) (?:send|message|msg|text|contact)(?: me)?(?: any)?(?: more)?(?: ${WORDS})?(?: again| anymore| any more)?`,
+  `no more ${WORDS}`, 'remove me(?: from (?:the|this|your) list)?',
+  `(?:(?:mujhe|mujhay|ye|yeh|${WORDS}) )*(?:(?:bhejna|bhejne|karna) )?band (?:karo|kro|karen|karein|kren|krein|kar do|kardo|krdo|kar den|kar dein|karden|kardein)`,
+  `(?:(?:mujhe|mujhay|ye|yeh|${WORDS}) )*(?:mat|na|nahi) (?:bhejo|bhejen|bhejein|bhejain)`,
+  `(?:(?:mujhe|mujhay) )?${WORDS} (?:mat|na|nahi) (?:karo|kro|karen|karein|kren|krein)`,
+  '(?:(?:مجھے|یہ|میسج|میسجز|پیغام|پیغامات) )*(?:(?:بھیجنا|بھیجنے|کرنا) )?بند (?:کرو|کریں|کردو|کر دو|کردیں|کر دیں)',
+  '(?:(?:مجھے|یہ|میسج|میسجز|پیغام|پیغامات) )*(?:مت|نہ) (?:بھیجو|بھیجیں)', '(?:مجھے )?(?:میسج|میسجز|پیغام) (?:مت|نہ) (?:کرو|کریں)',
+  'سٹاپ|اسٹاپ'
+].map(s => new RegExp(`^(?:${s})$`))
+const POLITE = /(^| )(?:please|plz|pls|kindly|ok|sir|bhai|yar|yaar|janab|پلیز|بھائی|براہ مہربانی|برائے مہربانی)(?= |$)/g
+function meansStop(text) {
+  const words = text.slice(0, 200).toLowerCase().replace(/['’]/g, '').replace(/ي/g, 'ی').replace(/ك/g, 'ک')
+    .replace(/[\u060c\u061b\u061f\u06d4\u0640\u064b-\u0652]|[^a-z0-9\u0600-\u06ff]+/g, ' ').replace(POLITE, ' ').replace(/ +/g, ' ').trim()
+  return STOP.some(s => s.test(words))
 }
 
 // Someone answers just "STOP" in their own chat: they get no more bulk messages. Anyone else who writes is someone he talks to.
 async function onIncoming({ messages }) {
-  for (const { key, message } of messages || []) {
+  for (const { key, message: outer } of messages || []) {
     if (!key || key.fromMe) continue
+    const message = outer?.ephemeralMessage?.message || outer // a chat with disappearing messages
     const text = message?.conversation || message?.extendedTextMessage?.text || ''
-    const stop = /^\W*(stop|unsubscribe)\W*$/i.test(text)
+    const stop = meansStop(text)
     try {
       const phone = await senderOf(key)
-      if (!phone || (stop ? optOuts : known).has(phone)) continue
+      if (!phone) continue
+      const isNew = !(stop ? optOuts : known).has(phone)
+      if (!stop) known.set(phone, Math.floor(Date.now() / 1000))
+      if (!isNew) continue
       if (stop) {
         optOuts.add(phone)
         if (bulk?.rows.some(r => r.phone === phone && r.status === 'sent')) bulkDay.stops++
-      } else known.add(phone)
+      }
       await saveBulk()
     } catch (e) { console.error('opt-out failed', e?.message) }
   }
@@ -819,7 +1027,7 @@ function publicState() {
     wa: { connection: wa.connection, me: wa.me, phone: wa.phone, linking: wa.linking, finishing: wa.finishing, pairingCode: wa.pairingCode, qr: wa.qr, error: wa.error },
     contacts: { count: contacts.size, rev: contactsRev },
     lockUntil: lockUntil > Date.now() ? lockUntil : null,
-    pace: { ...paceNow(), auto: pace.auto, most: AUTO.known.most, freshPerDay: bulkDay.freshLimit, freshMost: AUTO.fresh.most, leftFresh: Math.min(leftNow().fresh, 1e6), gaps: GAPS, perDays: PER_DAY, leftToday: bulkLeftToday() },
+    pace: { ...paceNow(), auto: pace.auto, most: AUTO.known.most, freshPerDay: bulkDay.freshLimit, freshMost: AUTO.fresh.most, quiet: QUIET?.text, leftFresh: Math.min(leftNow().fresh, 1e6), gaps: GAPS, perDays: PER_DAY, leftToday: bulkLeftToday() },
     stopped: optOuts.size,
     bulk: publicBulk()
   }
@@ -829,7 +1037,8 @@ function normalizePhone(raw) {
   let d = String(raw || '').replace(/\D/g, '')
   if (d.startsWith('00')) d = d.slice(2)
   if (d.length === 11 && d.startsWith('03')) d = '92' + d.slice(1) // Pakistani local format 03xx
-  if (d.length < 10 || d.length > 15) throw httpError(400, 'Enter the full number with country code, like 923001234567')
+  d = d.replace(/^920(?=3\d{9}$)/, '92') // +92 (0)300
+  if (d.length < 10 || d.length > 15 || d.startsWith('0')) throw httpError(400, 'Enter the full number with country code, like 923001234567')
   return d
 }
 
@@ -885,17 +1094,24 @@ async function handleApi(req, res, path) {
     const media = readMedia(body.media)
     const text = [String(body.message || '').trim().slice(0, 4000), readLink(body.link)].filter(Boolean).join('\n\n')
     if (!text && !media) throw httpError(400, 'Write a message, or add a photo, video, file or link')
-    try { await sock.sendMessage(wa.me, contentOf(text, media)) } catch (e) { throw httpError(502, 'WhatsApp did not take it: ' + shortError(e)) }
+    if (text && media?.kind === 'voice') throw httpError(400, VOICE_ALONE)
+    try { await sock.sendMessage(wa.me, contentOf(text, media, readPreview(body.preview))) } catch (e) { throw httpError(502, 'WhatsApp did not take it: ' + shortError(e)) }
     return sendJson(res, 200, { ok: true })
   }
 
   if (req.method === 'POST' && path === '/api/bulk/check') {
-    const { rows, bad, duplicates, optedOut } = readBulk(await readJson(req))
+    const { rows, bad, duplicates, optedOut, media } = readBulk(await readJson(req))
     return sendJson(res, 200, {
       total: rows.length, badCount: bad.length, bad: bad.slice(0, 50), duplicates, optedOut,
       sample: rows.slice(0, 3).map(({ phone, text }) => ({ phone, text })),
-      fresh: rows.filter(r => !known.has(r.phone)).length
+      fresh: rows.filter(r => !known.has(r.phone)).length,
+      link: !media && rows.length ? firstLink(rows[0].text) : null // photos and files show no card under a link
     })
+  }
+
+  if (req.method === 'POST' && path === '/api/preview') {
+    const { link } = await readJson(req)
+    return sendJson(res, 200, await previewOf(String(link || '')))
   }
 
   if (req.method === 'POST' && path === '/api/bulk/start') {
@@ -929,6 +1145,7 @@ const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/index.html': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/voice.js': ['voice.js', 'text/javascript; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],

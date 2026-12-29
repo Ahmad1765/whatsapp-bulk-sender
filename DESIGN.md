@@ -5,19 +5,23 @@ How the bulk sender works, what must stay true, and where to look when something
 
 ## 1. What it is
 
-An Android app that logs in to any WhatsApp account as a linked device and sends one message (text, photo, video, file,
-link) to many people, one at a time. The same program also runs on a laptop with `npm start`.
+An Android app that logs in to any WhatsApp account as a linked device and sends one message (text, photo, video, voice
+note, file, link) to many people, one at a time. The same program also runs on a laptop with `npm start`.
 
 **In scope:** login, contacts, bulk sending, results. **Removed on purpose** by the owner on 2026-12-26: communities,
-channels, scheduling, Status copies, push notifications. Don't add them back unasked.
+channels, scheduling, Status copies, push notifications. Don't add them back unasked. He asked for Status again on
+2026-12-30: `postStatus()` opens WhatsApp with the message, and he posts it there. The app never posts a Status itself, as
+the library would have to prepare it for every contact one by one.
 
 ## 2. The parts
 
 ```
 Android app (com.bulksender.app)
 ├── MainActivity.java    the window: a WebView showing the screens; reads the phone's contacts, copies the code,
-│                        opens WhatsApp, picks files, handles Back
-├── SenderService.java   foreground service: starts Node, shows progress, keeps the phone awake while sending
+│                        opens WhatsApp, picks files, gives the microphone, handles Back
+├── SenderService.java   foreground service: starts Node, shows progress, keeps the phone awake while sending,
+│                        and wakes it when a new day starts
+├── SharedMedia.java     lends WhatsApp the photo or video for his Status
 ├── bridge.cpp           starts Node inside the app's process and saves what it prints to log.txt
 └── Node 18 (libnode)    runs server.mjs = node18.js + server.js + libraries, bundled into one file
         │
@@ -29,6 +33,8 @@ Android app (com.bulksender.app)
 |---|---|
 | `server.js` | Everything behind the screens: login, contacts, media, sending, limits, the small web server |
 | `public/app.js`, `styles.css` | The screens. Holds only the message being written; everything else comes from the server |
+| `public/voice.js` | Records a voice note and turns the browser's WebM file into the Ogg file WhatsApp plays |
+| `android/screens.mjs` | Writes the screens in older JavaScript for the app: the browser inside a phone can be years old |
 | `android/node18.js` | Adds what Node on the phone lacks. Loaded before everything else |
 | `android/like-phone.cjs` | Makes the laptop's Node as limited as the phone's, for checks |
 | `android/build.mjs` | `npm run apk`: bundles, starts the bundle once under phone limits, builds and signs the app |
@@ -43,7 +49,7 @@ On the phone this is in the app's private folder `files/sender/`; on the laptop,
 | `auth/` | The WhatsApp login | Anyone with it can use the account. Never share, log or back up |
 | `data/key.txt` | The key the screens use to talk to the server | Other apps on the phone could reach the port, so it is needed |
 | `data/contacts.json` | Contacts: `phone → { name, file?, device? }` | Without a mark they came from WhatsApp, and go when he logs out |
-| `data/bulk.json` | The current or last send, today's counts, limits, STOP list, who wrote before | The STOP list must never be lost |
+| `data/bulk.json` | The current or last send, today's counts (and those of other accounts), limits, STOP list, who wrote before | The STOP list must never be lost |
 | `data/media/<id>` | The photo, video or file being sent | Only the newest and the one in the current send are kept |
 
 `saver()` writes each file to `.tmp` and renames it, one write at a time, so a power cut can't leave half a file.
@@ -65,10 +71,23 @@ disconnected ──Get code / QR──► starting ──► pairing (code or QR
 - If Android closes the app meanwhile, `resume()` finds the unfinished login in `auth/creds.json` and carries on.
 - Saving and removing `auth/` go through one line (`credsSaved`), or clearing away an old login could remove the new one.
 - `loginId` goes up with each new login, so a late save from the old one can't end up in the new one.
-- The WhatsApp version is looked up at every connection. An old one is refused with error 405.
+- The WhatsApp version is looked up for a new login and saved with it (`waVersion` in `creds.json`). It changes only when
+  WhatsApp refuses it with error 405. Others saw WhatsApp remove the device when it reconnected with another version.
+- A saved login is removed only when WhatsApp says so (401), when he logs out, or when a code runs out. Never because the
+  network refused (`WebSocket Error`) or because `creds.json` was cut off: the library keeps a copy, `creds.json.bak`.
 - Codes 402, 403, 406 and 440 (`REFUSED`) stop for good and explain why. Trying again would make a ban worse.
 
 ## 5. A send
+
+**Who gets it, in this order** (the owner asked for this on 2026-12-29):
+
+1. All numbers are checked first (`checkNumbers()`, 50 at a time). Those not on WhatsApp are out, and take no time or limit.
+2. People who wrote to him before (`known`).
+3. New people, a few a day. Whoever writes meanwhile moves to step 2.
+
+`known` comes from messages that arrive, from the history WhatsApp sends once after a login (`onHistory()`), and from the
+contact tokens WhatsApp gives for chats that aren't new (`readTokens()`), which also works for an older login. WhatsApp
+sends only recent history: someone who wrote long ago can count as new until they write again.
 
 Each person is a row: `waiting → sending → sent`, or `failed`, `invalid` (not on WhatsApp), `skipped` (replied STOP),
 `unsure` (cut off halfway). `ack` says `delivered` or `read`. The send itself is `running`, `paused`, `stopped` or `done`.
@@ -76,18 +95,26 @@ Each person is a row: `waiting → sending → sent`, or `failed`, `invalid` (no
 `bulkTick()` runs every second and sends at most one message:
 
 1. Stop if it isn't running, WhatsApp isn't connected, or the gap hasn't passed.
-2. Pause if WhatsApp restricted the account (`lockUntil`) or `warningSign()` sees trouble.
-3. `nextRow()` picks who is next. People who wrote to him before come first.
-4. `sendBulkRow()` saves the row as `sending`, checks the number is on WhatsApp, then sends.
+2. Pause if WhatsApp restricted the account (`lockUntil`). Numbers left to check? Do that instead of sending.
+3. Pause if `warningSign()` sees trouble.
+4. Nobody at night (`daytime()`): 11:30 pm to 6 am by the phone's clock. `nextRow()` picks who is next, or nobody when today's
+   limit is used up. `sendBulkRow()` saves the row as `sending`, then
+   sends. If the connection was gone nothing went out (error 428), so that person keeps their turn.
 5. **WhatsApp can still refuse it afterwards.** `onStatus()` → `onRefused()` takes the "sent" back. Error 463 means
    the account may not start new chats: that person keeps their turn and everything pauses until the lock ends.
 
-**Speed** (`AUTO`, `nextDay()`, `leftNow()`): one message every 10 seconds, with two daily limits.
+**Speed** (`AUTO`, `nextDay()`, `leftNow()`): one message every 10 seconds, with two daily limits. A day is 24 hours from
+its first message (`since`), not the calendar's day: that gave a second full limit at midnight.
 
 | | First day | After a good, full day | At most | After a bad day |
 |---|---|---|---|---|
-| People who wrote to him before (`known`) | 100 | doubles | 1,000 | halves, at least 50 |
+| People who wrote to him before (`known`) | 250, then doubles the same day (`growLimit()`) | stays, or doubles | 2,500 | halves, at least 50 |
 | New people (`fresh`) | 20 | 10 more | 50 | halves, at least 10 |
+
+The first limit doubles on the same day when it is used up, 80% arrived, at most 2% replied STOP, WhatsApp gave no warning,
+and 10 minutes passed for answers. So 5,000 people who wrote take about 2 days. The owner had 1,000 a day in 1.11, for less
+risk, and then chose 2,500, knowing that it makes a ban more likely. The latest to write come first: they answer for how the rest will go. The limit for new people stays small on
+purpose: WhatsApp counts those itself.
 
 WhatsApp restricts numbers that start many *new* chats, at 15 to 50 a day by other developers' reports, whatever the
 delay. That is why the limits differ. The numbers are estimates: WhatsApp publishes none.
@@ -104,6 +131,7 @@ Every one needs the `x-key` header. Ten wrong keys lock that address out for 15 
 | `GET /api/contacts` | All contacts. Asked for only when `contacts.rev` changes |
 | `POST /api/contacts/import` | `{ people }` from the phone (replaces its earlier ones) or `{ text }` from a .vcf file |
 | `POST /api/media` | The photo, video or file itself, at most 64 MB |
+| `POST /api/preview` | `{ link }`: the title, text and picture of that page, for the card under a link, or null |
 | `POST /api/bulk/check` | Reads the list and says who gets what. Sends nothing |
 | `POST /api/bulk/start` | Starts. Needs `agreed: true` |
 | `POST /api/bulk/pause`, `resume`, `stop`, `retry` | Controls |
@@ -111,7 +139,8 @@ Every one needs the `x-key` header. Ten wrong keys lock that address out for 15 
 | `POST /api/pace` | Change the speed |
 | `POST /api/test` | Send it to his own number |
 
-The Android app gives the screens `window.Android` with `loadContacts()`, `copy(text)` and `openWhatsApp()`. The contacts
+The Android app gives the screens `window.Android` with `loadContacts()`, `copy(text)`, `openWhatsApp()` and
+`postStatus(text, media, type)`. The contacts
 come back through `window.onPhoneContacts(list)`, and the Back button calls `window.appBack()`.
 
 ## 7. Rules that must stay true
@@ -121,7 +150,7 @@ Each one is here because breaking it would hurt someone, or already did.
 1. **Nobody gets a message twice.** A row is saved as `sending` before it is sent. After a crash it becomes `unsure`
    and is never sent again by itself.
 2. **"Sent" is never shown for a refused message.** Always handle status `0` in `onStatus()`.
-3. **STOP is forever.** Check `optOuts` when the list is read and again just before sending. Never clear it.
+3. **STOP is forever.** `meansStop()` knows it in English, Roman Urdu and Urdu, but only as the whole message. Check `optOuts` when the list is read and again just before sending. Never clear it.
 4. **Stop when WhatsApp says stop.** While `lockUntil` is in the future nothing goes out, not even by hand.
 5. **Nothing is sent without** the review screen and the agreement box.
 6. **What was reviewed is what is sent.** Any edit calls `edited()`, which throws the review away.
@@ -142,19 +171,23 @@ Each one is here because breaking it would hurt someone, or already did.
 3. Change the code. Keep it small.
 4. `npm test`: all must pass, every time. One that fails now and then is a bug too: one like that hid a real login bug. `test/server.test.js` is login and contacts, `bulk.test.js` sending, `screens.test.js` the
    screens in a real Chrome.
-5. Changed the login, `node18.js` or a library? `npm run check:login` cuts a real WhatsApp connection on purpose. It
-   uses a made-up number, so it needs no account and disturbs nobody.
-6. Raise `versionCode` and `versionName` in `android/app/build.gradle`, and `version` in `package.json`, then `npm run apk`.
-7. Try the phone parts without an account: `npm run apk -- pretend`, install it on the emulator or a spare phone, and
+5. Changed the screens? Look at them in an old browser too. Chromium 74 is what Android 10 came with:
+   `commondatastorage.googleapis.com/chromium-browser-snapshots`, `Win_x64/638880/chrome-win.zip`. Show it the files
+   `packScreens` writes, not `public/`, with `chrome.exe --headless --screenshot=x.png ADDRESS`.
+6. Changed the login, `node18.js` or a library? `npm run check:login` cuts a real WhatsApp connection on purpose. It
+   uses a made-up number, so it needs no account and disturbs nobody. Run it after `npm run apk`, never after a pretend build.
+7. Raise `versionCode` and `versionName` in `android/app/build.gradle`, and `version` in `package.json`, then `npm run apk`.
+8. Try the phone parts without an account: `npm run apk -- pretend`, install it on the emulator or a spare phone, and
    go through the list below. This found two bugs that no other test could.
-8. Try it on a real phone before giving it to anyone: open it, log in, send a test to your own number.
-9. Changed how it works? Update this file. A test fails if an address in section 6 is missing.
+9. Try it on a real phone before giving it to anyone: open it, log in, send a test to your own number.
+10. Changed how it works? Update this file. A test fails if an address in section 6 is missing.
 
-**The list for step 7.** `android/tap.py` can tap for you, by the words on the screen.
+**The list for step 8.** `android/tap.py` can tap for you, by the words on the screen.
 
 - Close the app while it starts, twice. It must open normally the third time.
 - Get a code, leave the app, turn on airplane mode, come back, close the app, open it: the same code every time.
 - Leave the app until the login is done, then come back: it asks for contacts, then for notifications.
+- Record a voice note: the phone asks for the microphone the first time. Say no once, then yes.
 - Add a photo, then a video, then a PDF with File. Send each. Use real sizes: a tiny one hid a bug. Screen off once.
 - Kill it halfway (`adb shell run-as com.bulksender.app kill -9 PID`, not with the real version): it carries on by itself
   and nobody gets it twice.
@@ -162,7 +195,7 @@ Each one is here because breaking it would hurt someone, or already did.
 The emulator is called `bulk`: `emulator -avd bulk -gpu swiftshader`, in `dev/android-toolchain/sdk/emulator`. It is slow.
 Switch off Google Play services in it (`adb shell pm disable-user com.google.android.gms`), or they close the app.
 
-**Updating Baileys:** pin the exact version, read its release notes and security advisories, then do steps 4 to 8. It
+**Updating Baileys:** pin the exact version, read its release notes and security advisories, then do steps 4 to 9. It
 changes often, and WhatsApp can break old versions without warning.
 
 ## 9. When something breaks
@@ -175,6 +208,7 @@ row, it shows why. With a USB cable:
 |---|---|
 | The app closes as it opens | The reason when it is opened again. Usually something the phone's Node lacks: `node18.js`, `like-phone.cjs`, or a file `build.mjs` didn't pack |
 | "Refused the connection (405)" | WhatsApp wants a newer version: `fetchLatestBaileysVersion()` in `connect()`, or update Baileys |
+| Logged out by itself | The reason in brackets on the login page. `device_removed`: WhatsApp or he removed it (see Baileys issue 2110). With a cable, the `Connection closed` lines just before it |
 | Back to the number page during login | The `close` part of `connect()`, then `resume()`. Run `npm run check:login` |
 | WhatsApp says the code is wrong | He typed an older one, or `requestPairingCode()` made a new one instead of repeating it |
 | Stuck on "Code accepted" | The connection after 515: is `auth/` saved before `connect()` reads it (`credsSaved`)? |
@@ -182,6 +216,9 @@ row, it shows why. With a USB cable:
 | No contacts | The contacts permission, `loadContacts()` in `MainActivity` (Android refuses the question if the app isn't in front), then `setDeviceContacts()` |
 | Shown as sent, but nobody got it | `onStatus()` and `onRefused()`: which error came back? |
 | Sending stopped by itself | The reason is on the Sending screen: lock, STOP replies, low delivery, three failures, or today's limit |
+| Stuck on "Loading" on some phone | JavaScript its browser is too old for: `packScreens`, and step 5 of section 8 |
+| Many counted as new although they wrote | `onHistory()` and `readTokens()`. WhatsApp sends only recent history |
+| A link without a card | The page has no title for others to read, or refuses programs (Instagram, Facebook): `previewOf()` |
 | Sending stops with the screen off | The service or the phone's battery saver: `watch()` in `SenderService`, "Ignore battery optimization" |
 | Photos or videos fail | `contentOf()`, `readMedia()`, and free space in the app's cache folder |
 | Number banned or restricted | Not a bug. See section 5, and the official ways in `README.md` |
@@ -191,7 +228,8 @@ row, it shows why. With a USB cable:
 - Baileys is unofficial and bulk messages are against WhatsApp's terms. The number can be banned whatever the app does.
 - Android only. After the phone restarts, a send carries on when the app is next opened.
 - One send at a time, one account at a time.
-- Links arrive without a preview picture.
+- A link's card is made for the first link of the message. In a CSV with other links per person, those go without a card.
+- A voice note can't have text. Sound that isn't Ogg Opus (MP3, M4A) goes as a file.
 - `bulk.json` is written whole after each message. Fine for 10,000 people; more would need a database.
 
 ## 11. Why it is this way
@@ -216,3 +254,7 @@ row, it shows why. With a USB cable:
 | 1.0–1.4 | "Could not start" shown while it ran fine | Android closed the app while it was starting | Only a real error, or three times in a row, counts |
 | 1.0–1.4 | No contacts after the login | The question came while he was still in WhatsApp, so Android refused it | It waits until the app is in front |
 | 1.2–1.6 | No photo, video or file could be sent ("ENOENT ... /tmp") | The phone's Node ignores `TMPDIR` and used `/tmp`, which phones don't have. The pretend WhatsApp skipped that step | `node18.js` sets it; the pretend WhatsApp now encrypts for real |
+| 1.0–1.7 | Logged out by itself after a while | Not proven on his phone. Four causes found in the code: another WhatsApp version at each reconnect, a login cut off while saving was deleted, a network refusal was taken for a logout or ban, and the reason was never shown | One version per login, the library's copy is used, network refusals are retried, the reason is on the login page |
+| 1.0–1.8 | Second full limit right after midnight | A day was the calendar's day | 24 hours from the first message |
+| 1.0–1.8 | Stuck on "Loading" on phones with an old browser inside | The app held newer JavaScript | `packScreens` |
+| 1.0–1.8 | Too many people counted as new | Only messages in the recent history counted, and one broken chat lost the rest | Contact tokens count too, and each chat is on its own |
