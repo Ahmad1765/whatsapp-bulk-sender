@@ -49,7 +49,8 @@ On the phone this is in the app's private folder `files/sender/`; on the laptop,
 | `auth/` | The WhatsApp login | Anyone with it can use the account. Never share, log or back up |
 | `data/key.txt` | The key the screens use to talk to the server | Other apps on the phone could reach the port, so it is needed |
 | `data/contacts.json` | Contacts: `phone → { name, file?, device? }` | Without a mark they came from WhatsApp, and go when he logs out |
-| `data/bulk.json` | The current or last send, today's counts (and those of other accounts), limits, STOP list, who wrote before | The STOP list must never be lost |
+| `data/bulk.json` | The current or last send, today's counts (and those of other accounts), limits, STOP list, who wrote before, what WhatsApp did (`notes`) | The STOP list must never be lost |
+| `data/sent.json` | Who got which message in earlier sends: `[key, [phones]]` (`keyOf()`) | Written when a send starts, not after every message |
 | `data/media/<id>` | The photo, video or file being sent | Only the newest and the one in the current send are kept |
 
 `saver()` writes each file to `.tmp` and renames it, one write at a time, so a power cut can't leave half a file.
@@ -103,17 +104,35 @@ Each person is a row: `waiting → sending → sent`, or `failed`, `invalid` (no
 5. **WhatsApp can still refuse it afterwards.** `onStatus()` → `onRefused()` takes the "sent" back. Error 463 means
    the account may not start new chats: that person keeps their turn and everything pauses until the lock ends.
 
-**Speed** (`AUTO`, `nextDay()`, `leftNow()`): one message every 10 seconds, with two daily limits. A day is 24 hours from
+**Speed** (`AUTO`, `nextDay()`, `leftNow()`): one message every 30 to 42 seconds, with two daily limits. A day is 24 hours from
 its first message (`since`), not the calendar's day: that gave a second full limit at midnight.
 
 | | First day | After a good, full day | At most | After a bad day |
 |---|---|---|---|---|
-| People who wrote to him before (`known`) | 250, then doubles the same day (`growLimit()`) | stays, or doubles | 2,500 | halves, at least 50 |
+| People who wrote to him before (`known`) | 250, then doubles the same day (`growLimit()`) | stays, or doubles | 1,000 | halves, at least 50 |
 | New people (`fresh`) | 20 | 10 more | 50 | halves, at least 10 |
 
+About 100 an hour: the owner sent about 100 an hour without trouble and was restricted at over 200 (2026-12-31). Up to
+1.14 it was one every 10 seconds, 360 an hour. `GAPS` has nothing faster, and a faster one saved before is raised. Each
+wait is a new random one (`newWait()`), up to a sixth shorter or longer than the gap, so the average stays. The owner
+decided this on 2026-12-31, after hearing that it does not prevent bans. The limits do that work.
+
+1,000 a day is for both together, also with a limit he sets himself; the small limit for new people then holds too.
+
+**After WhatsApp says stop** (`slowDown()`, `bulkDay.slowUntil`): a restriction, a ban or a logout he didn't do in the app puts
+the limit at 50, adds 50 after a good, full day instead of doubling, and lets nobody new in for 7 days after it ends. Removing
+the app in WhatsApp's Linked devices looks the same as WhatsApp doing it, so that counts too. A warning before that
+(`capping_status` in `setQuota()`) pauses the send and keeps new people out for a week. The reason WhatsApp gives
+(`enforcementType`) is kept in `notes`, and Settings shows it. A number that comes from 1.13 or earlier also starts slowly, as
+those versions kept no reason and allowed 2,500.
+
+**The same message twice** (`readBulk()`): who got it before is left out, unless he ticks "Send it again". The same photo, video
+or file is the same message whatever is written under it (the SHA-256 of the file), and without one it is the text. The
+owner's case, 2026-12-30: two sends with one photo and lists that overlap. A picture that was edited or saved again is another one.
+
 The first limit doubles on the same day when it is used up, 80% arrived, at most 2% replied STOP, WhatsApp gave no warning,
-and 10 minutes passed for answers. So 5,000 people who wrote take about 2 days. The owner had 1,000 a day in 1.11, for less
-risk, and then chose 2,500, knowing that it makes a ban more likely. The latest to write come first: they answer for how the rest will go. The limit for new people stays small on
+and 10 minutes passed for answers. So 5,000 people who wrote take about 5 days. The owner had 2,500 a day in 1.12, the number
+was restricted for 24 hours the same day, and he chose 1,000 in all. The latest to write come first: they answer for how the rest will go. The limit for new people stays small on
 purpose: WhatsApp counts those itself.
 
 WhatsApp restricts numbers that start many *new* chats, at 15 to 50 a day by other developers' reports, whatever the
@@ -154,7 +173,7 @@ Each one is here because breaking it would hurt someone, or already did.
 4. **Stop when WhatsApp says stop.** While `lockUntil` is in the future nothing goes out, not even by hand.
 5. **Nothing is sent without** the review screen and the agreement box.
 6. **What was reviewed is what is sent.** Any edit calls `edited()`, which throws the review away.
-7. **No tricks to hide from WhatsApp:** no fake typing, no random wording, no switching accounts. They don't prevent
+7. **No tricks to hide from WhatsApp:** no fake typing, no random wording, no switching accounts. (The random wait is the owner's choice, see section 5.) They don't prevent
    bans, and WhatsApp looks for them.
 8. **A connection lost during login keeps the same code.**
 9. **The phone's Node is not the laptop's Node.** It is version 18, without ICU: no `Intl`, no strict `TextDecoder`,
@@ -221,7 +240,7 @@ row, it shows why. With a USB cable:
 | A link without a card | The page has no title for others to read, or refuses programs (Instagram, Facebook): `previewOf()` |
 | Sending stops with the screen off | The service or the phone's battery saver: `watch()` in `SenderService`, "Ignore battery optimization" |
 | Photos or videos fail | `contentOf()`, `readMedia()`, and free space in the app's cache folder |
-| Number banned or restricted | Not a bug. See section 5, and the official ways in `README.md` |
+| Number banned or restricted | Not a bug. Settings, What WhatsApp did, has the reason. See section 5, and the official ways in `README.md` |
 
 ## 10. Known limits
 
@@ -257,4 +276,6 @@ row, it shows why. With a USB cable:
 | 1.0–1.7 | Logged out by itself after a while | Not proven on his phone. Four causes found in the code: another WhatsApp version at each reconnect, a login cut off while saving was deleted, a network refusal was taken for a logout or ban, and the reason was never shown | One version per login, the library's copy is used, network refusals are retried, the reason is on the login page |
 | 1.0–1.8 | Second full limit right after midnight | A day was the calendar's day | 24 hours from the first message |
 | 1.0–1.8 | Stuck on "Loading" on phones with an old browser inside | The app held newer JavaScript | `packScreens` |
+| 1.0–1.13 | Nobody knew why WhatsApp restricted the number, and Resume went on at the same speed | The reason and the warnings before it were thrown away | `notes`, `slowDown()` |
+| 1.0–1.13 | Some people got the same photo twice | Two sends with lists that overlap: each send only knew itself | `data/sent.json` |
 | 1.0–1.8 | Too many people counted as new | Only messages in the recent history counted, and one broken chat lost the rest | Contact tokens count too, and each chat is on its own |

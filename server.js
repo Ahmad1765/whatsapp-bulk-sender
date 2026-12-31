@@ -9,7 +9,7 @@ import { existsSync, createWriteStream } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import makeWASocket, { useMultiFileAuthState, fetchLatestBaileysVersion, DEFAULT_CONNECTION_CONFIG, DisconnectReason, Browsers, jidNormalizedUser } from 'baileys'
 import pino from 'pino'
@@ -30,12 +30,14 @@ const DAY = 24 * 60 * MINUTE
 const envNumber = (name, fallback) => { const n = Number(process.env[name]); return process.env[name] && n >= 0 ? n : fallback }
 // Between one person and the next, and the most in a day. Settings can change them, to one of these.
 // auto: the daily limit follows how people take the messages (see nextLimit), and gap and perDay are not used.
-const pace = { auto: !process.env.BULK_PER_DAY, gap: envNumber('BULK_GAP_SECONDS', 30), perDay: envNumber('BULK_PER_DAY', 100) }
-const GAPS = [10, 30, 60, 120]
+const pace = { auto: !process.env.BULK_PER_DAY, gap: envNumber('BULK_GAP_SECONDS', 36), perDay: envNumber('BULK_PER_DAY', 100) }
+const GAPS = [36, 60, 120] // the middle of each wait, see newWait(). 36 seconds: about 100 an hour. Up to 1.14 it was 10, which is 360 an hour.
 const PER_DAY = [50, 100, 200, 500, 1000]
 // People who never wrote to the account have their own small limit: WhatsApp restricts numbers that start many new
 // chats, and others report it after 15 to 50 a day. People who wrote before are not new chats.
-const AUTO = { gap: 10, known: { first: 250, least: 50, most: 2500 }, fresh: { first: 20, least: 10, most: 50 } }
+const AUTO = { gap: GAPS[0], known: { first: 250, least: 50, most: 1000 }, fresh: { first: 20, least: 10, most: 50 } } // known.most: for everyone together
+// After WhatsApp restricts, warns or logs out the number: this long nobody new, and the limit grows by 50 a day only
+const SLOW_FOR = 7 * DAY
 const ANSWER_TIME = 10 * MINUTE // between one step of the limit and the next, so STOPs and refusals can come in
 const PROOF_TIME = 2 * 60 * MINUTE // how long it waits, awake, for enough of them to arrive
 // No messages at night, by this phone's clock: people who are woken up report the number
@@ -64,14 +66,21 @@ let bulk = null // the current or last bulk send: { id, createdAt, status, error
 // Today, for the account `me`: messages sent (fresh: to new people), how many arrived, how many replied STOP, whether
 // it had to stop, and the automatic limits. A day is 24 hours from its first message (since): with the calendar's day, a
 // send that reached the limit at 23:50 got a second full limit at midnight.
-const newDay = (limit, freshLimit, me) => ({ since: 0, limit, freshLimit, me, count: 0, fresh: 0, delivered: 0, stops: 0, trouble: false })
+// slowUntil: see SLOW_FOR. warned: how far WhatsApp's warnings had gone, so each one stops a send once.
+const newDay = (limit, freshLimit, me) => ({ since: 0, limit, freshLimit, me, count: 0, fresh: 0, delivered: 0, stops: 0, trouble: false, slowUntil: 0, warned: 0 })
 let bulkDay = newDay(AUTO.known.first, AUTO.fresh.first, null)
 let otherDays = {} // account -> its day, so logging in to another one and back is not a way around the limit
 let lockUntil = 0 // WhatsApp lets this account start no new chats until then
+let lockWhy = null // its reason, in WhatsApp's own word
+let notes = [] // what WhatsApp did to this number, with its reason: { at, what }, the newest last
+let sentTo = new Map() // message (see keyOf) -> the numbers that got it in earlier sends. The current one is in bulk.rows.
 let quotaLeft = Infinity // messages to new people WhatsApp still allows, for accounts where it sets a number
 let reconnectIn = 2000
 let known = new Map() // numbers that have written to this account -> when last, in seconds: they get a send first
 let bulkLastAt = 0
+// Each wait is a new random one, up to a sixth shorter or longer than the gap: 30 to 42 seconds for 36. The owner asked for it.
+const newWait = () => 5 / 6 + Math.random() / 3
+let waitFactor = 1
 let checkedAt = 0 // when WhatsApp was last asked which numbers exist
 let tokensRead = -1 // the login (loginId) whose saved contact tokens were read
 let bulkFails = 0 // in a row
@@ -87,6 +96,7 @@ async function loadData() {
     await writeFile(keyFile, accessKey)
   }
   await loadBulk()
+  await loadSent()
   try {
     if (existsSync(CONTACTS_FILE)) contacts = new Map(JSON.parse(await readFile(CONTACTS_FILE, 'utf8')))
   } catch (e) { console.error('Could not read data/contacts.json:', e.message) }
@@ -197,11 +207,16 @@ async function connect() {
           setTimeout(connect, 500)
         } else if (code === DisconnectReason.loggedOut) {
           pauseBulk('WhatsApp was logged out. Log in again, then tap Resume.')
+          if (!wa.linking && !wa.finishing) { // he didn't do it in the app, so it can be a restriction
+            note(`Logged the app out (${why})`)
+            slowDown(AUTO.known.least)
+          }
           forgetWhatsAppContacts()
-          await stopLinking(wa.linking || wa.finishing ? 'WhatsApp did not accept the login. Try again.' : `WhatsApp logged the app out (${why}). Log in again to continue.`)
+          await stopLinking(wa.linking || wa.finishing ? 'WhatsApp did not accept the login. Try again.' : `WhatsApp logged the app out (${why}). If WhatsApp shows a restriction, wait until it ends. Then log in again. Sending starts slowly.`)
         } else if (REFUSED[code]) {
           // Trying again and again would only make it worse. The login is kept, for when the ban is over.
           pauseBulk(REFUSED[code])
+          if (code !== 440) { note(`Banned the number (${code})`); slowDown(AUTO.known.least) }
           wa = { ...blankWa(), phone: wa.phone, error: REFUSED[code] }
         } else if (wa.linking) {
           // Phones often drop the connection while he is in WhatsApp typing the code. So connect again and keep the
@@ -294,20 +309,54 @@ const REFUSED = {
 
 // ---------- what WhatsApp allows this account ----------
 
-const lockText = () => `WhatsApp has stopped this number from starting new chats until ${new Date(lockUntil).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}. Send nothing until then: trying more can get it banned.`
+const lockText = () => `WhatsApp has stopped this number from starting new chats until ${new Date(lockUntil).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}. Send nothing until then: trying more can get it banned.${lockWhy ? ` Its reason: ${reasonText(lockWhy)}.` : ''}`
 
-function setLock({ isActive, timeEnforcementEnds }) {
+// WhatsApp explains these nowhere, so its own word is always shown too
+const reasonText = (why) => ({ BIZ_QUALITY: 'message quality, which can mean blocks and reports', WEB_COMPANION_ONLY: 'only linked devices, such as this app, are stopped' }[why] || (why.startsWith('BIZ_COMMERCE') ? 'something in the messages that may not be sold on WhatsApp' : 'not explained')) + ` (${why})`
+
+function setLock({ isActive, timeEnforcementEnds, enforcementType }) {
+  const isNew = !(lockUntil > Date.now()) // WhatsApp tells it again at every login
   lockUntil = isActive ? new Date(timeEnforcementEnds || Date.now() + 60 * MINUTE).getTime() : 0
   if (isActive) {
+    const why = enforcementType && enforcementType !== 'DEFAULT' ? enforcementType : null
+    if (isNew || (why && why !== lockWhy)) {
+      lockWhy = why
+      note(`Restricted the number: ${why ? reasonText(why) : 'no reason given'}`)
+      slowDown(AUTO.known.least)
+    }
     bulkDay.trouble = true
     pauseBulk(lockText())
   }
   saveBulk()
 }
 
+function note(what) {
+  console.log('WhatsApp:', what)
+  notes = [...notes, { at: Date.now(), what }].slice(-20)
+}
+
+const isSlow = () => bulkDay.slowUntil > Date.now()
+function slowDown(limit) {
+  bulkDay.trouble = true
+  bulkDay.limit = Math.min(bulkDay.limit, limit)
+  bulkDay.slowUntil = Math.max(Date.now(), lockUntil) + SLOW_FOR
+  saveBulk()
+}
+
+const WARNINGS = ['FIRST_WARNING', 'SECOND_WARNING', 'CAPPED']
+
 function setQuota(cap) {
   const total = Number(cap?.total_quota)
   quotaLeft = total > 0 ? Math.max(0, total - Number(cap.used_quota || 0)) : Infinity
+  if (!cap?.capping_status) return
+  const level = WARNINGS.indexOf(cap.capping_status) + 1
+  if (level > (bulkDay.warned || 0)) { // a day saved by an earlier version has none
+    note(`Warned about starting new chats (${cap.capping_status})`)
+    slowDown(bulkDay.limit)
+    pauseBulk(`WhatsApp warned this number about starting new chats (${cap.capping_status}), so it stopped. New people now wait a week. Tap Resume to go on with people who wrote to you.`)
+  }
+  bulkDay.warned = level
+  saveBulk()
 }
 
 // WhatsApp answers these for the app's own screens. Without an answer, the limits here still hold.
@@ -414,11 +463,13 @@ async function receiveMedia(req) {
   const id = randomBytes(8).toString('hex')
   const path = join(MEDIA_DIR, id)
   let size = 0
+  const hash = createHash('sha256')
   try {
     await pipeline(req, async function * (chunks) {
       for await (const c of chunks) {
         size += c.length
         if (size > MAX_MEDIA_BYTES) throw httpError(413, 'That file is larger than 64 MB')
+        hash.update(c)
         yield c
       }
     }, createWriteStream(path))
@@ -427,7 +478,7 @@ async function receiveMedia(req) {
     await rm(path, { force: true })
     throw e
   }
-  const media = { id, name, type: /^[\w.+-]+\/[\w.+-]+$/.test(type) ? type : 'application/octet-stream', kind: kindOf(type), size }
+  const media = { id, name, type: /^[\w.+-]+\/[\w.+-]+$/.test(type) ? type : 'application/octet-stream', kind: kindOf(type), size, hash: hash.digest('hex') }
   // Only the new file and the one of the current send are still needed
   for (const old of await readdir(MEDIA_DIR)) if (old !== id && old !== bulk?.media?.id) await rm(join(MEDIA_DIR, old), { force: true })
   files.clear()
@@ -538,17 +589,45 @@ async function loadBulk() {
     lockUntil = saved.lockUntil || 0
     bulkLastAt = saved.lastAt || 0
     optOuts = new Set(saved.optOuts || [])
-    if (saved.pace) { Object.assign(pace, { auto: false }, saved.pace); paceChosen = true }
+    lockWhy = saved.lockWhy || null
+    notes = saved.notes || []
+    if (saved.pace) { Object.assign(pace, { auto: false }, saved.pace, { gap: Math.max(GAPS[0], saved.pace.gap) }); paceChosen = true }
     // Cut off mid-message: not sent again by itself, so nobody gets it twice
     for (const r of bulk?.rows || []) {
       if (r.status === 'sending') Object.assign(r, { status: 'unsure', error: 'Cut off while sending: it may or may not have arrived' })
     }
+    if (bulk?.media && !bulk.media.hash) { // up to 1.13
+      try { bulk.media.hash = createHash('sha256').update(await readFile(join(MEDIA_DIR, bulk.media.id))).digest('hex') } catch (e) { console.error('last photo or file not read', e.message) }
+    }
+    // Up to 1.13 a restriction was not kept, and 2,500 a day got a number restricted: so the update starts slowly
+    if (!saved.notes) slowDown(AUTO.known.least)
   } catch (e) {
     console.error('Could not read data/bulk.json, starting fresh:', e.message)
   }
 }
 
-const saveBulk = saver(BULK_FILE, () => ({ bulk, day: bulkDay, otherDays, lastAt: bulkLastAt, optOuts: [...optOuts], known: [...known], lockUntil, ...(paceChosen && { pace }) }))
+// ---------- who already got a message ----------
+
+const SENT_FILE = join(DATA_DIR, 'sent.json') // apart from bulk.json, which is written after every message
+const saveSent = saver(SENT_FILE, () => [...sentTo].map(([key, phones]) => [key, [...phones]]))
+
+async function loadSent() {
+  try {
+    if (existsSync(SENT_FILE)) sentTo = new Map(JSON.parse(await readFile(SENT_FILE, 'utf8')).map(([key, phones]) => [key, new Set(phones)]))
+  } catch (e) { console.error('Could not read data/sent.json:', e.message) }
+}
+
+// The same photo, video or file is the same message, whatever is written under it. Without one, the text is what counts.
+const keyOf = (text, media) => media?.hash || createHash('sha256').update(text).digest('hex')
+
+// The current send's people join the earlier ones when the next send starts. Until then WhatsApp can still refuse a message.
+const gotIt = (b) => (b?.rows || []).filter(r => ['sent', 'unsure', 'sending'].includes(r.status)).map(r => [keyOf(r.text, b.media), r.phone])
+function rememberSent() {
+  for (const [key, phone] of gotIt(bulk)) sentTo.set(key, (sentTo.get(key) || new Set()).add(phone))
+  saveSent()
+}
+
+const saveBulk = saver(BULK_FILE, () => ({ bulk, day: bulkDay, otherDays, lastAt: bulkLastAt, optOuts: [...optOuts], known: [...known], lockUntil, lockWhy, notes, ...(paceChosen && { pace }) }))
 
 // Rows of cells. Handles quotes, line breaks inside quotes, and Excel's semicolon or tab files.
 function parseCsv(raw) {
@@ -584,7 +663,7 @@ function cleanPhone(raw) {
 
 // People picked from the contacts get the message for everyone. In a CSV, column 1 is the number and column 2
 // that person's own message; if it is empty, they get the message for everyone.
-function readBulk({ phones, csv, message, link, media: rawMedia }) {
+function readBulk({ phones, csv, message, link, media: rawMedia, skipSent }) {
   const media = readMedia(rawMedia)
   const everyone = String(message || '').trim()
   const extra = readLink(link)
@@ -593,6 +672,8 @@ function readBulk({ phones, csv, message, link, media: rawMedia }) {
   const seen = new Set()
   let duplicates = 0
   let optedOut = 0
+  let sentBefore = 0
+  const lastGot = new Set(gotIt(bulk).map(String))
   const picked = (Array.isArray(phones) ? phones : []).map(p => [String(p)])
   const lines = parseCsv(csv)
   ;[...lines, ...picked].forEach((cells, i) => {
@@ -609,6 +690,11 @@ function readBulk({ phones, csv, message, link, media: rawMedia }) {
       if (optOuts.has(phone)) { optedOut++; return }
       if (seen.has(phone + text)) { duplicates++; return }
       seen.add(phone + text)
+      const key = keyOf(text, media)
+      if (sentTo.get(key)?.has(phone) || lastGot.has(String([key, phone]))) {
+        sentBefore++
+        if (skipSent) return
+      }
       rows.push({ phone, text, status: 'waiting' })
     } catch (e) {
       if (e.message === VOICE_ALONE) throw e
@@ -620,7 +706,7 @@ function readBulk({ phones, csv, message, link, media: rawMedia }) {
   const rank = (r) => known.has(r.phone) ? known.get(r.phone) + 1 : 0
   rows.sort((a, b) => rank(b) - rank(a))
   if (rows.length > BULK_MAX_ROWS) throw httpError(400, `That is ${rows.length} messages. The most in one go is ${BULK_MAX_ROWS}.`)
-  return { rows, bad, duplicates, optedOut, media }
+  return { rows, bad, duplicates, optedOut, sentBefore, media }
 }
 const VOICE_ALONE = 'A voice note goes on its own. Remove the text and the link, also from the CSV file, or remove the voice note.'
 
@@ -629,7 +715,7 @@ const bulkActive = () => ['running', 'paused'].includes(bulk?.status)
 const wellReceived = ({ count, delivered, stops, trouble }) => !trouble && delivered >= count * 0.8 && stops <= count * 0.02
 
 // The limit for people who wrote before was used up: did it go well? Then it doubles right away, not only tomorrow.
-const limitUsed = () => pace.auto && bulkDay.limit < AUTO.known.most && bulkDay.count > 0 && bulkDay.count - bulkDay.fresh >= bulkDay.limit
+const limitUsed = () => pace.auto && !isSlow() && bulkDay.limit < AUTO.known.most && bulkDay.count > 0 && bulkDay.count - bulkDay.fresh >= bulkDay.limit
 function growLimit() {
   if (!limitUsed() || !wellReceived(bulkDay) || Date.now() - bulkLastAt < ANSWER_TIME) return
   bulkDay.limit = Math.min(AUTO.known.most, bulkDay.limit * 2)
@@ -642,17 +728,17 @@ function proofNeeded(b) {
 }
 
 // Tomorrow's automatic limits. A bad day halves both. After a good day, each one that was used up grows.
-function nextDay({ limit, freshLimit, count, fresh, delivered, stops, trouble, me }) {
+function nextDay({ limit, freshLimit, count, fresh, delivered, stops, trouble, me, slowUntil, warned }) {
   const bad = trouble || (count >= 30 && (delivered < count * 0.5 || stops > count * 0.03))
   const good = !bad && wellReceived({ count, delivered, stops, trouble })
   if (bad) {
     limit = Math.max(AUTO.known.least, Math.round(limit / 2))
     freshLimit = Math.max(AUTO.fresh.least, Math.round(freshLimit / 2))
   } else if (good) {
-    if (count - fresh >= limit * 0.8) limit = Math.min(AUTO.known.most, limit * 2)
+    if (count - fresh >= limit * 0.8) limit = Math.min(AUTO.known.most, isSlow() ? limit + AUTO.known.least : limit * 2)
     if (fresh >= freshLimit * 0.8) freshLimit = Math.min(AUTO.fresh.most, freshLimit + 10)
   }
-  return newDay(limit, freshLimit, me)
+  return { ...newDay(limit, freshLimit, me), slowUntil, warned }
 }
 
 // The gap and the limit in use now
@@ -661,13 +747,17 @@ function paceNow() {
     bulkDay = nextDay(bulkDay)
     if (online()) askLimits(sock) // WhatsApp's own number of new chats may be new too
   }
-  return pace.auto ? { gap: AUTO.gap, perDay: bulkDay.limit } : pace
+  const perDay = Math.min(AUTO.known.most, pace.auto || isSlow() ? bulkDay.limit : Infinity, pace.auto ? Infinity : pace.perDay)
+  return { gap: pace.auto ? AUTO.gap : pace.gap, perDay }
 }
-// How many more can go today: to people who wrote before, and to new people. With a limit he set himself, it is one number for all.
+// How many more can go today: to people who wrote before, and to new people
 function leftNow() {
   const { perDay } = paceNow()
-  if (!pace.auto) { const left = Math.max(0, perDay - bulkDay.count); return { known: left, fresh: Math.min(left, quotaLeft) } }
-  return { known: Math.max(0, perDay - (bulkDay.count - bulkDay.fresh)), fresh: Math.min(quotaLeft, Math.max(0, bulkDay.freshLimit - bulkDay.fresh)) }
+  const all = Math.max(0, (pace.auto ? AUTO.known.most : perDay) - bulkDay.count)
+  return {
+    known: pace.auto ? Math.min(all, Math.max(0, perDay - (bulkDay.count - bulkDay.fresh))) : all,
+    fresh: isSlow() ? 0 : Math.min(all, quotaLeft, Math.max(0, bulkDay.freshLimit - bulkDay.fresh))
+  }
 }
 const bulkLeftToday = () => leftNow().known
 
@@ -728,6 +818,7 @@ function setAccount(me) {
     delete otherDays[me]
     known.clear()
     lockUntil = 0
+    lockWhy = null
     quotaLeft = Infinity
   }
   bulkDay.me = me
@@ -761,6 +852,7 @@ function startBulk(body) {
   if (body.agreed !== true) throw httpError(400, 'Confirm that these people know you and agreed to get messages')
   const { rows, media } = readBulk(body)
   if (!rows.length) throw httpError(400, 'Nobody to send to')
+  rememberSent()
   bulk = { id: randomBytes(5).toString('hex'), createdAt: Date.now(), status: 'running', error: null, media, preview: readPreview(body.preview), rows }
   bulkFails = 0
   saveBulk()
@@ -774,7 +866,8 @@ function publicBulk() {
   const checking = bulk.rows.filter(r => r.status === 'waiting' && !r.jid).length
   const night = isNight()
   const proof = next || night ? null : proofNeeded(bulk)
-  const limitEnds = !next && count('waiting') && bulkDay.since ? bulkDay.since + DAY : 0
+  const onlyNew = !bulk.rows.some(r => r.status === 'waiting' && known.has(r.phone))
+  const limitEnds = !next && count('waiting') && bulkDay.since ? Math.max(bulkDay.since + DAY, onlyNew ? bulkDay.slowUntil : 0) : 0
   return {
     id: bulk.id, createdAt: bulk.createdAt, status: bulk.status, error: bulk.error, total: bulk.rows.length,
     text: bulk.rows[0].text.slice(0, 200), media: bulk.media && { kind: bulk.media.kind, name: bulk.media.name }, delivered: bulk.rows.filter(r => r.ack === 'delivered').length, read: bulk.rows.filter(r => r.ack === 'read').length,
@@ -791,6 +884,7 @@ async function sendBulkRow(r, { media, preview }) {
   if (optOuts.has(r.phone) || optOuts.has(userOf(r.jid))) return Object.assign(r, { status: 'skipped', at: Date.now(), error: 'Asked for no more messages' })
   Object.assign(r, { status: 'sending', at: Date.now() })
   bulkLastAt = Date.now()
+  waitFactor = newWait()
   const isFresh = !known.has(r.phone)
   await saveBulk() // on disk before it is sent, so a restart never sends it again
   try {
@@ -814,7 +908,7 @@ async function bulkTick() {
   if (lockUntil > Date.now()) return pauseBulk(lockText())
   const unchecked = b.rows.filter(r => r.status === 'waiting' && !r.jid)
   const passed = (since) => Math.abs(Date.now() - since) // the phone's clock can be set back
-  if (unchecked.length ? passed(checkedAt) < CHECK_GAP : passed(bulkLastAt) < paceNow().gap * 1000) return
+  if (unchecked.length ? passed(checkedAt) < CHECK_GAP : passed(bulkLastAt) < paceNow().gap * 1000 * waitFactor) return
   if (!unchecked.length && isNight()) return
   if (b.rows.some(r => r.status === 'waiting' && known.has(r.phone))) growLimit()
   if (!unchecked.length && b.rows.some(x => x.status === 'waiting') && !nextRow(b)) { // today's limit
@@ -1027,8 +1121,9 @@ function publicState() {
     wa: { connection: wa.connection, me: wa.me, phone: wa.phone, linking: wa.linking, finishing: wa.finishing, pairingCode: wa.pairingCode, qr: wa.qr, error: wa.error },
     contacts: { count: contacts.size, rev: contactsRev },
     lockUntil: lockUntil > Date.now() ? lockUntil : null,
-    pace: { ...paceNow(), auto: pace.auto, most: AUTO.known.most, freshPerDay: bulkDay.freshLimit, freshMost: AUTO.fresh.most, quiet: QUIET?.text, leftFresh: Math.min(leftNow().fresh, 1e6), gaps: GAPS, perDays: PER_DAY, leftToday: bulkLeftToday() },
+    pace: { ...paceNow(), auto: pace.auto, chosen: pace.perDay, slowUntil: isSlow() ? bulkDay.slowUntil : null, step: AUTO.known.least, most: AUTO.known.most, freshPerDay: bulkDay.freshLimit, freshMost: AUTO.fresh.most, quiet: QUIET?.text, leftFresh: Math.min(leftNow().fresh, 1e6), gaps: GAPS, perDays: PER_DAY, leftToday: bulkLeftToday() },
     stopped: optOuts.size,
+    notes: notes.slice(-3),
     bulk: publicBulk()
   }
 }
@@ -1100,9 +1195,9 @@ async function handleApi(req, res, path) {
   }
 
   if (req.method === 'POST' && path === '/api/bulk/check') {
-    const { rows, bad, duplicates, optedOut, media } = readBulk(await readJson(req))
+    const { rows, bad, duplicates, optedOut, sentBefore, media } = readBulk(await readJson(req))
     return sendJson(res, 200, {
-      total: rows.length, badCount: bad.length, bad: bad.slice(0, 50), duplicates, optedOut,
+      total: rows.length, badCount: bad.length, bad: bad.slice(0, 50), duplicates, optedOut, sentBefore,
       sample: rows.slice(0, 3).map(({ phone, text }) => ({ phone, text })),
       fresh: rows.filter(r => !known.has(r.phone)).length,
       link: !media && rows.length ? firstLink(rows[0].text) : null // photos and files show no card under a link

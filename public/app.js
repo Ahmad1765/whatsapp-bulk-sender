@@ -31,7 +31,7 @@ let people = [] // the phone's contacts: { phone, name, stopped }
 let peopleRev = null
 let results = new Map() // phone -> how the last send went for them
 let resultsSig = ''
-const blankDraft = () => ({ message: '', link: '', media: null, who: 'some', picked: new Set(), csv: '', csvName: '', agreed: false, check: null, card: null })
+const blankDraft = () => ({ message: '', link: '', media: null, who: 'some', picked: new Set(), csv: '', csvName: '', agreed: false, again: false, check: null, card: null })
 let draft = blankDraft()
 const ui = { phone: '', search: '', filter: 'all', armed: '', busy: '', rec: null }
 
@@ -82,21 +82,26 @@ const fmtTime = (t) => {
   const date = d.toDateString() === day(0) ? 'Today' : d.toDateString() === day(-1) ? 'Yesterday' : d.toLocaleDateString([], { day: 'numeric', month: 'short' })
   return `${date}, ${time}`
 }
-const fmtWhen = (t) => new Date(t).toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit' })
+const fmtWhen = (t) => new Date(t).toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit', ...(t - Date.now() > 6 * 864e5 && { day: 'numeric', month: 'long' }) })
+const fmtDay = (t) => new Date(t).toLocaleDateString([], { day: 'numeric', month: 'long' })
 const fmtClock = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`
 const textOf = (file) => new Response(file).text() // File.text() came with Chrome 76
 const duration = (seconds) => {
   const min = Math.max(1, Math.round(seconds / 60))
   return min < 90 ? `${min} min` : `${Math.round(min / 60)} hours`
 }
-// How long n messages take if it goes well, when `fresh` of them go to people who never wrote to him. The limit for those who
-// did grows during the day, up to p.most.
+const waits = (gap) => `${Math.round(gap * 5 / 6)} to ${Math.round(gap * 7 / 6)} seconds` // as newWait() in server.js
+// How long n messages take if it goes well, when `fresh` of them go to people who never wrote to him. The daily limit for
+// everyone is `most`. While it goes slowly (after a restriction) it grows by p.step a day, and new people wait.
 function takes(n, fresh) {
   const p = S.pace
-  const days = (left, today, limit, grow) => { let d = left > 0 ? 1 : 0; for (left -= today; left > 0; left -= limit) { d++; limit = grow(limit) } return d }
-  const d = p.auto
-    ? Math.max(days(n - fresh, p.most - (p.perDay - p.leftToday), p.most, (x) => x), days(fresh, p.leftFresh, p.freshPerDay, (x) => Math.min(p.freshMost, x + 10)))
-    : days(n, p.leftToday, p.perDay, (x) => x)
+  const most = p.auto ? p.most : p.chosen
+  const slow = p.slowUntil ? Math.ceil((p.slowUntil - Date.now()) / 864e5) : 0
+  const days = (left, today, limit, grow) => { let d = left > 0 ? 1 : 0; for (left -= today; left > 0; left -= limit) { d++; limit = grow(limit, d) } return d }
+  const d = Math.max(
+    slow ? days(n, p.leftToday, p.perDay, (x, day) => day < slow ? Math.min(most, x + p.step) : most) : days(n, most - (p.perDay - p.leftToday), most, (x) => x),
+    fresh ? slow + days(fresh, p.leftFresh, p.freshPerDay, (x) => Math.min(p.freshMost, x + 10)) : 0
+  )
   return d <= 1 ? duration(n * p.gap) : `${fmtNum(d)} days${p.auto ? ' if it goes well' : ''}`
 }
 
@@ -359,14 +364,15 @@ function viewReview() {
       <div class="bubble">${m ? mediaPreview(m, true) : ''}${linkCard}${first.text ? `<p dir="auto">${esc(first.text).replace(/https?:\/\/\S+/g, (u) => `<span class="linkish">${u}</span>`)}</p>` : ''}</div>${c.link && !card ? '<span class="small">The page of this link has no preview, so people see only the link.</span>' : ''}</div>` : ''}
     <section class="card kv">
       <div><span>To</span><span>${nPeople(c.total)}</span></div>
-      ${left('Rows with a problem', c.badCount)}${left('Duplicates', c.duplicates)}${left('Replied STOP', c.optedOut)}
-      <div><span>How</span><span>One every ${S.pace.gap < 60 ? S.pace.gap + ' seconds' : count(S.pace.gap / 60, 'minute', 'minutes')}, ${S.pace.auto ? 'people who wrote to you first' : `up to ${fmtNum(S.pace.perDay)} a day`}${S.pace.quiet ? `, none from ${esc(S.pace.quiet)}` : ''}</span></div>
-      ${c.fresh ? `<div><span>Never wrote to you</span><span>${fmtNum(c.fresh)}${S.pace.auto ? `, ${fmtNum(S.pace.freshPerDay)} a day` : ''}</span></div>` : ''}
+      ${draft.again ? '' : left('Already got it', c.sentBefore)}${left('Rows with a problem', c.badCount)}${left('Duplicates', c.duplicates)}${left('Replied STOP', c.optedOut)}
+      <div><span>How</span><span>One every ${waits(S.pace.gap)}, ${S.pace.auto ? 'people who wrote to you first' : `up to ${fmtNum(S.pace.perDay)} a day`}${S.pace.quiet ? `, none from ${esc(S.pace.quiet)}` : ''}</span></div>
+      ${c.fresh ? `<div><span>Never wrote to you</span><span>${fmtNum(c.fresh)}, ${S.pace.slowUntil ? `not before ${fmtDay(S.pace.slowUntil)}` : `${fmtNum(S.pace.freshPerDay)} a day`}</span></div>` : ''}
       ${c.total ? `<div><span>Takes</span><span>about ${takes(c.total, c.fresh)}</span></div>` : ''}
       <div class="warn">${icon('info')}<span>${c.fresh > 50 ? `${fmtNum(c.fresh)} of these people never wrote to this number. Starting that many new chats is what gets numbers restricted, so they go slowly. Faster and safer: share wa.me/${esc(String(S.wa.me || '').split('@')[0])} where they see it, such as your shop or page. Whoever writes to you moves to the front.` : `WhatsApp doesn't allow bulk messages, and can ban ${esc(fmtPhone(S.wa.me) || 'your number')} for them.`}</span></div>
     </section>
     ${statusPost() ? `<section class="card"><button type="button" class="btn-2" data-act="status">${icon('image')}Post to my Status too</button><span class="muted small">Opens WhatsApp. Choose My status there. People you saved, who saved you too, can see it. Nobody gets a message.</span></section>` : ''}
     ${c.bad.length ? `<ul class="card list">${c.bad.map((x) => `<li><span class="grow"><span class="mono">Row ${x.row}: ${esc(x.value || 'empty')}</span><span class="err">${esc(x.why)}</span></span></li>`).join('')}</ul>` : ''}
+    ${c.sentBefore ? `<label class="card row-card check"><input type="checkbox" id="again" ${draft.again ? 'checked' : ''} ${ui.busy ? 'disabled' : ''}><span class="grow">Send it again to the ${nPeople(c.sentBefore)} who already got it</span></label>` : ''}
     ${c.total ? `<label class="card row-card check"><input type="checkbox" id="agree" ${draft.agreed ? 'checked' : ''}><span class="grow">These people know me and agreed to get messages</span></label>` : ''}
   </main>
   <div class="actions">
@@ -445,12 +451,15 @@ function viewSettings() {
     <section class="card">
       <div class="field"><b class="small">Speed</b>${segments('auto', 'Speed', [[true, 'Automatic'], [false, 'Set it myself']], p.auto)}</div>
       ${p.quiet ? `<p class="small">No messages from ${esc(p.quiet)}.</p>` : ''}
-      ${p.auto ? `<p class="small">Today: up to ${fmtNum(p.perDay)} people who wrote to you before, and ${fmtNum(p.freshPerDay)} who never did. One every ${p.gap} seconds.</p>
-      <p class="muted small">When the messages arrive well, the first limit doubles during the day, up to ${fmtNum(p.most)}. The one for new people grows each good day, up to ${fmtNum(p.freshMost)}. After a bad day both halve. Starting many new chats is what WhatsApp restricts, so new people go slowly.</p>` : `
+      ${p.slowUntil ? `<p class="small"><b>Starting slowly</b> until ${fmtDay(p.slowUntil)}, which makes a new restriction less likely: ${fmtNum(p.perDay)} a day, ${fmtNum(p.step)} more after each good, full day, and only people who wrote to you before.</p>` : p.auto ? `<p class="small">Today: up to ${fmtNum(p.perDay)} people who wrote to you before, and ${fmtNum(p.freshPerDay)} who never did. One every ${waits(p.gap)}, so about ${fmtNum(3600 / p.gap)} an hour.</p>
+      <p class="muted small">When the messages arrive well, the first limit doubles during the day. The most in a day, for everyone together, is ${fmtNum(p.most)}. The one for new people grows each good day, up to ${fmtNum(p.freshMost)}. After a bad day both halve. Starting many new chats is what WhatsApp restricts, so new people go slowly.</p>` : ''}
+      ${p.auto ? '' : `
       <div class="field"><b class="small">Wait between people</b>${segments('gap', 'Wait between people', p.gaps.map((g) => [g, g < 60 ? g + ' sec' : g / 60 + ' min']), p.gap)}</div>
-      <div class="field"><b class="small">Most messages a day</b>${segments('perDay', 'Most messages a day', p.perDays.map((n) => [n, n]), p.perDay)}</div>
-      <p class="muted small">Slower is safer. Faster makes it more likely that WhatsApp bans the number.</p>`}
+      <div class="field"><b class="small">Most messages a day</b>${segments('perDay', 'Most messages a day', p.perDays.map((n) => [n, n]), p.chosen)}</div>
+      <p class="muted small">Each wait is a new random one, now ${waits(p.gap)}. At most ${fmtNum(p.freshPerDay)} messages a day go to people who never wrote to you. Slower is safer. Faster makes it more likely that WhatsApp bans the number.</p>`}
     </section>
+    ${S.notes.length ? `<b class="muted small">What WhatsApp did</b>
+    <ul class="card list">${[...S.notes].reverse().map((n) => `<li><span class="grow">${esc(n.what)}<span class="muted small">${esc(fmtTime(n.at))}</span></span></li>`).join('')}</ul>` : ''}
     <section class="card row-card">${icon('block')}<span class="grow"><b>Replied STOP</b><span class="muted small">Always left out</span></span><b class="n">${fmtNum(S.stopped)}</b></section>
   </main>${nav('settings')}`
 }
@@ -681,7 +690,7 @@ const payload = () => {
   const { id, kind, thumb, width, height, seconds, waveform } = draft.media || {}
   const voice = kind === 'voice'
   return {
-    phones: chosen(), csv: draft.who === 'csv' ? draft.csv : '', message: voice ? '' : draft.message, link: voice ? '' : draft.link,
+    phones: chosen(), csv: draft.who === 'csv' ? draft.csv : '', message: voice ? '' : draft.message, link: voice ? '' : draft.link, skipSent: !draft.again,
     media: id && { id, thumb, width, height, seconds, waveform }, preview: draft.card
   }
 }
@@ -744,7 +753,9 @@ const actions = {
   },
   test() {
     return busy('test', async () => {
-      await api('/api/test', { ...payload(), message: payload().message || draft.check.sample[0]?.text })
+      const p = payload()
+      const own = !p.message.trim() && draft.check.sample[0]?.text // the link is in it already
+      await api('/api/test', own ? { ...p, message: own, link: '' } : p)
       toast('Sent. Look in the chat with yourself in WhatsApp.')
     })
   },
@@ -787,6 +798,12 @@ document.addEventListener('change', async (e) => {
     paintPicked()
   }
   if (t.id === 'agree') { draft.agreed = t.checked; render(true) }
+  if (t.id === 'again') {
+    const before = draft.check
+    draft.again = t.checked
+    await actions.check()
+    if (draft.check === before) { draft.again = !draft.again; render(true) } // it failed, so the review still shows the old choice
+  }
   const file = t.type === 'file' && t.files[0]
   if (!file) return
   if (t.id === 'visual' || t.id === 'document') return busy('media', () => addMedia(file, t.id === 'document'))

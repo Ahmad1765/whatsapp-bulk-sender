@@ -74,19 +74,28 @@ with a preview when their page offers one; some sites, such as Instagram, refuse
 
 ## Sending limits
 
-First every number is checked, and those not on WhatsApp are left out. Then one message goes out every 10 seconds, first to
-people who wrote to this account before, with two daily limits:
+First every number is checked, and those not on WhatsApp are left out. Then one message goes out every 30 to 42 seconds (a new
+random wait each time), first to people who wrote to this account before, with two daily limits:
 
 | | First day | After a good, full day | At most |
 |---|---|---|---|
-| People who wrote to this account before | 250, doubling during the day while messages arrive well | stays | 2,500 |
+| People who wrote to this account before | 250, doubling during the day while messages arrive well | stays | 1,000 |
 | People who never did | 20 | 10 more | 50 |
+
+About 100 an hour, and never more than 1,000 a day, in all.
+
+Who already got the same photo, video, file or text in an earlier send is left out. The review screen says how many, and can
+bring them back. A photo that was cropped, edited or saved again counts as another one.
 
 Nothing goes out from 11:30 pm to 6 am, by the clock of the device it runs on (`BULK_QUIET_HOURS=off` turns that off).
 
 A day is 24 hours from its first message. When its limit is used up, sending stops and carries on by itself the next day.
 
-A bad day halves both. A new account starts over. Settings, Set it myself, gives one fixed limit instead.
+A bad day halves both. A new account starts over. Settings, Set it myself, gives one fixed limit instead; the small one for
+new people stays.
+
+After WhatsApp restricts the number, bans it or logs the app out, it starts again at 50 a day, 50 more after each good, full
+day, and for a week only to people who wrote before. Settings shows what WhatsApp did and the reason it gave.
 
 New people go slowly because WhatsApp restricts numbers that start many new chats. Developers report it after 15 to 50 a
 day, whatever the delay between messages. For many new people, use the paid Business broadcasts in the WhatsApp Business
@@ -95,6 +104,7 @@ app, or the official WhatsApp Business Platform.
 Sending pauses by itself when:
 
 - WhatsApp restricts the account or slows it down, until the restriction ends
+- WhatsApp warns the account about starting new chats
 - more than 3% (and at least 3) reply STOP
 - fewer than half of the messages arrive within 30 minutes
 - 3 tries in a row fail, or the account is logged out
@@ -105,7 +115,7 @@ The device that runs it talks straight to WhatsApp, with no other server in betw
 these folders are in this repository, and none should be shared:
 
 - `auth/`: the WhatsApp login. Anyone with it can use the account.
-- `data/`: the access key, contacts, the current or last send, and its photo, video or file
+- `data/`: the access key, contacts, the current or last send with its photo, video or file, and who got which message
 - `android/signing/`: the key that signs the Android app
 
 ## Development

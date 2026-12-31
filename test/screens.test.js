@@ -192,6 +192,27 @@ test('a CSV gives each person their own message, and its bad rows are shown', as
   await page.done()
 })
 
+test('the test to his own number is what people get: a link is in it once, also without a message or from a CSV', async () => {
+  const srv = await linkedServer({ env: FAST, contacts: PEOPLE })
+  const page = await phone(srv, '?key=testkey#new')
+  const tested = async () => {
+    fake.sent = []
+    await button(page, 'Review before sending').click()
+    await button(page, 'Send a test to my own number').click()
+    await waitFor('the test', () => fake.sent.length)
+    return fake.sent[0].content.text
+  }
+  await page.getByLabel(/^Link/).fill('http://127.0.0.1:1/shop')
+  await button(page, 'Everyone').click()
+  assert.equal(await tested(), 'http://127.0.0.1:1/shop')
+
+  await link(page, 'Back').click()
+  await button(page, 'CSV file').click()
+  await page.setInputFiles('#csv', { name: 'list.csv', mimeType: 'text/csv', buffer: Buffer.from('923005550001,Hello Ali') })
+  assert.equal(await tested(), 'Hello Ali\n\nhttp://127.0.0.1:1/shop')
+  await page.done()
+})
+
 test('typing is not interrupted when contacts arrive, and a contacts file can be imported', async () => {
   const srv = await linkedServer()
   const page = await phone(srv, '?key=testkey#new')
@@ -229,10 +250,12 @@ test('while sending: progress, pause, resume, stop with two taps; settings; log 
   await link(page, 'Settings').click()
   await button(page, 'Automatic').click()
   await see(page, 'Today: up to 250 people who wrote to you before, and 20 who never did')
+  await see(page, 'One every 30 to 42 seconds, so about 100 an hour')
   await shot(page, '12-automatic')
   await button(page, 'Set it myself').click()
   await button(page, '2 min').click()
   await page.locator('[data-value="120"][aria-pressed="true"]').waitFor()
+  await see(page, 'now 100 to 140 seconds')
   assert.equal((await srv.state()).pace.gap, 120)
   await shot(page, '11-settings')
   await button(page, 'Log out, or switch account').click()
@@ -502,7 +525,7 @@ test("when today's limit is reached the screen says it stopped and when it carri
   await page.done()
 })
 
-test('5,000 people who wrote take about 2 days, not a week; while it waits for results the screen says what for', async () => {
+test('5,000 people who wrote take about 5 days; while it waits for results the screen says what for', async () => {
   const srv = await linkedServer({ env: { BULK_GAP_SECONDS: '', BULK_PER_DAY: '' }, contacts: PEOPLE })
   const page = await phone(srv, '?key=testkey')
   await see(page, 'WhatsApp linked')
@@ -512,7 +535,7 @@ test('5,000 people who wrote take about 2 days, not a week; while it waits for r
     await page.goto(`http://127.0.0.1:${srv.port}/#sending`)
   }
   await show({})
-  await see(page, 'about 2 days if it goes well left')
+  await see(page, 'about 5 days if it goes well left')
   await page.unroute('**/api/state')
   await show({ sent: 300, left: 4700, leftToday: 0, night: true, resumesAt: new Date(2027, 0, 1, 9).getTime() })
   await page.getByRole('heading', { name: 'Stopped for the night' }).waitFor()
@@ -523,6 +546,45 @@ test('5,000 people who wrote take about 2 days, not a week; while it waits for r
   await page.getByRole('heading', { name: 'Waiting for results' }).waitFor()
   await see(page, '70 of 80')
   await shot(page, '17-results')
+  await page.done()
+})
+
+// ---------- people who already got a message ----------
+
+test('the review leaves out who already got this message, and one tap brings them back', async () => {
+  const srv = await linkedServer({ env: FAST, contacts: PEOPLE })
+  await srv.api('/api/bulk/start', { phones: ['923005550001', '923005550002'], message: 'Eid sale', agreed: true })
+  await srv.until('done', (s) => s.bulk?.status === 'done')
+  const page = await phone(srv, '?key=testkey#new')
+  await page.getByLabel('Message').fill('Eid sale')
+  await button(page, 'Everyone').click()
+  await button(page, 'Review before sending').click()
+  await button(page, 'Send to 1 person').waitFor()
+  await see(page, '2, left out')
+  await shot(page, '20-sent-before')
+  await page.getByLabel('Send it again to the 2 people who already got it').check()
+  await button(page, 'Send to 3 people').waitFor()
+  await page.getByLabel('Send it again to the 2 people who already got it').uncheck()
+  await button(page, 'Send to 1 person').waitFor()
+  await page.getByLabel('These people know me and agreed to get messages').check()
+  await button(page, 'Send to 1 person').click()
+  await see(page, 'Results')
+  assert.deepEqual(fake.sent.map((m) => m.jid), ['923005550001', '923005550002', '923005550003'].map(jid))
+  await page.done()
+})
+
+test('after a restriction the screens say why, how slowly it goes, and when new people are next', async () => {
+  const srv = await linkedServer({ env: { BULK_GAP_SECONDS: '', BULK_PER_DAY: '' }, contacts: PEOPLE })
+  srv.sock.ev.emit('connection.update', { reachoutTimeLock: { isActive: true, timeEnforcementEnds: new Date(Date.now() + 3600 * 1000), enforcementType: 'WEB_COMPANION_ONLY' } })
+  const page = await phone(srv, '?key=testkey#settings')
+  await see(page, 'Starting slowly')
+  await see(page, 'WEB_COMPANION_ONLY')
+  await shot(page, '21-slow')
+  await page.goto(`http://127.0.0.1:${srv.port}/#new`)
+  await page.getByLabel('Message').fill('Eid sale')
+  await button(page, 'Everyone').click()
+  await button(page, 'Review before sending').click()
+  await see(page, /3, not before/)
   await page.done()
 })
 
