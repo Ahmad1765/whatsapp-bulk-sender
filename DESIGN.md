@@ -98,7 +98,7 @@ Each person is a row: `waiting → sending → sent`, or `failed`, `invalid` (no
 1. Stop if it isn't running, WhatsApp isn't connected, or the gap hasn't passed.
 2. Pause if WhatsApp restricted the account (`lockUntil`). Numbers left to check? Do that instead of sending.
 3. Pause if `warningSign()` sees trouble.
-4. Nobody at night (`daytime()`): 11:30 pm to 6 am by the phone's clock. `nextRow()` picks who is next, or nobody when today's
+4. It sends at any hour: the owner had a night pause (11:30 pm to 6 am) taken out on 2026-12-31. `nextRow()` picks who is next, or nobody when today's
    limit is used up. `sendBulkRow()` saves the row as `sending`, then
    sends. If the connection was gone nothing went out (error 428), so that person keeps their turn.
 5. **WhatsApp can still refuse it afterwards.** `onStatus()` → `onRefused()` takes the "sent" back. Error 463 means
@@ -109,7 +109,7 @@ its first message (`since`), not the calendar's day: that gave a second full lim
 
 | | First day | After a good, full day | At most | After a bad day |
 |---|---|---|---|---|
-| People who wrote to him before (`known`) | 250, then doubles the same day (`growLimit()`) | stays, or doubles | 1,000 | halves, at least 50 |
+| People who wrote to him before (`known`) | 2,400 | stays. After a bad day it doubles again, also on the same day (`growLimit()`) | 2,400 | halves, at least 50 |
 | New people (`fresh`) | 20 | 10 more | 50 | halves, at least 10 |
 
 About 100 an hour: the owner sent about 100 an hour without trouble and was restricted at over 200 (2026-12-31). Up to
@@ -117,22 +117,23 @@ About 100 an hour: the owner sent about 100 an hour without trouble and was rest
 wait is a new random one (`newWait()`), up to a sixth shorter or longer than the gap, so the average stays. The owner
 decided this on 2026-12-31, after hearing that it does not prevent bans. The limits do that work.
 
-1,000 a day is for both together, also with a limit he sets himself; the small limit for new people then holds too.
+2,400 a day is for both together, also with a limit he sets himself; the small limit for new people then holds too.
 
 **After WhatsApp says stop** (`slowDown()`, `bulkDay.slowUntil`): a restriction, a ban or a logout he didn't do in the app puts
 the limit at 50, adds 50 after a good, full day instead of doubling, and lets nobody new in for 7 days after it ends. Removing
 the app in WhatsApp's Linked devices looks the same as WhatsApp doing it, so that counts too. A warning before that
 (`capping_status` in `setQuota()`) pauses the send and keeps new people out for a week. The reason WhatsApp gives
-(`enforcementType`) is kept in `notes`, and Settings shows it. A number that comes from 1.13 or earlier also starts slowly, as
-those versions kept no reason and allowed 2,500.
+(`enforcementType`) is kept in `notes`, and Settings shows it. Up to 1.17 every
+update from 1.13 or earlier also started slowly; now only what is in `notes` does that.
 
 **The same message twice** (`readBulk()`): who got it before is left out, unless he ticks "Send it again". The same photo, video
 or file is the same message whatever is written under it (the SHA-256 of the file), and without one it is the text. The
 owner's case, 2026-12-30: two sends with one photo and lists that overlap. A picture that was edited or saved again is another one.
 
-The first limit doubles on the same day when it is used up, 80% arrived, at most 2% replied STOP, WhatsApp gave no warning,
-and 10 minutes passed for answers. So 5,000 people who wrote take about 5 days. The owner had 2,500 a day in 1.12, the number
-was restricted for 24 hours the same day, and he chose 1,000 in all. The latest to write come first: they answer for how the rest will go. The limit for new people stays small on
+After a bad day the first limit doubles on the same day when it is used up, 80% arrived, at most 2% replied STOP, WhatsApp gave no warning,
+and 10 minutes passed for answers. So 5,000 people who wrote take about 3 days. The owner had 2,500 a day in 1.12, the number
+was restricted for 24 hours the same day, and he chose 1,000 in all. On 2026-12-31 he chose 100 an hour day and night, so 2,400,
+from the first day: he sees the 200 and more an hour as the cause. That is not proven. The latest to write come first: they answer for how the rest will go. The limit for new people stays small on
 purpose: WhatsApp counts those itself.
 
 WhatsApp restricts numbers that start many *new* chats, at 15 to 50 a day by other developers' reports, whatever the

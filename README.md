@@ -79,19 +79,17 @@ random wait each time), first to people who wrote to this account before, with t
 
 | | First day | After a good, full day | At most |
 |---|---|---|---|
-| People who wrote to this account before | 250, doubling during the day while messages arrive well | stays | 1,000 |
+| People who wrote to this account before | 2,400 | stays | 2,400 |
 | People who never did | 20 | 10 more | 50 |
 
-About 100 an hour, and never more than 1,000 a day, in all.
+About 100 an hour, and never more than 2,400 a day, in all. It sends day and night.
 
 Who already got the same photo, video, file or text in an earlier send is left out. The review screen says how many, and can
 bring them back. A photo that was cropped, edited or saved again counts as another one.
 
-Nothing goes out from 11:30 pm to 6 am, by the clock of the device it runs on (`BULK_QUIET_HOURS=off` turns that off).
-
 A day is 24 hours from its first message. When its limit is used up, sending stops and carries on by itself the next day.
 
-A bad day halves both. A new account starts over. Settings, Set it myself, gives one fixed limit instead; the small one for
+A bad day halves both. The first one then doubles during the day while messages arrive well. A new account starts over. Settings, Set it myself, gives one fixed limit instead; the small one for
 new people stays.
 
 After WhatsApp restricts the number, bans it or logs the app out, it starts again at 50 a day, 50 more after each good, full

@@ -246,20 +246,20 @@ async function onDay (first, day, rows, extra = {}) {
   return srv
 }
 
-test('automatic: starts at 250, doubles after a good full day, halves after a bad one, stays between 50 and 1,000', async () => {
+test('automatic: 2,400 from the first day, halves after a bad one, doubles after a good full day, stays between 50 and 2,400', async () => {
   const first = await bulkServer(AUTO)
   const { pace } = await first.state()
-  assert.deepEqual([pace.auto, pace.gap, pace.perDay, pace.leftToday], [true, 36, 250, 250])
+  assert.deepEqual([pace.auto, pace.gap, pace.perDay, pace.leftToday], [true, 36, 2400, 2400])
   const good = { since: YESTERDAY(), limit: 100, count: 100, delivered: 90, stops: 1, trouble: false }
   for (const [what, day, want] of [
-    ['a good day', good, 200], ['at the top', { ...good, limit: 1000, count: 1000, delivered: 950 }, 1000],
+    ['a good day', good, 200], ['at the top', { ...good, limit: 2400, count: 2400, delivered: 2300 }, 2400],
     ['a small send proves nothing', { ...good, count: 10, delivered: 10, stops: 0 }, 100], ['no sends', { ...good, count: 0, delivered: 0, stops: 0 }, 100],
     ['many do not arrive', { ...good, delivered: 40 }, 50], ['people reply STOP', { ...good, stops: 5 }, 50],
     ['WhatsApp slowed it down', { ...good, trouble: true, limit: 400 }, 200], ['never under 50', { ...good, trouble: true, limit: 50 }, 50]
   ]) assert.equal((await (await onDay(first, day, [{ phone: A, text: 'x', status: 'sent', at: 1 }])).state()).pace.perDay, want, what)
 })
 
-test('another account starts at 250 again; the same one keeps its limit', async () => {
+test('another account starts at 2,400 again; the same one keeps its limit', async () => {
   const first = await bulkServer(AUTO)
   const srv = await onDay(first, { since: Date.now() - 3600 * 1000, limit: 800, count: 20 }, [{ phone: A, text: 'x', status: 'sent', at: 1 }])
   assert.equal((await srv.state()).pace.leftToday, 780)
@@ -267,7 +267,7 @@ test('another account starts at 250 again; the same one keeps its limit', async 
   await srv.api('/api/link', { phone: '923009998888' })
   fake.sockets.at(-1).open('923009998888:1@s.whatsapp.net')
   await srv.until('logged in', (st) => st.wa.connection === 'open')
-  assert.equal((await srv.state()).pace.leftToday, 250)
+  assert.equal((await srv.state()).pace.leftToday, 2400)
 })
 
 test('people who have written to him get it first', async () => {
@@ -478,7 +478,7 @@ test('WhatsApp allows no more new chats today: it asks again the next day instea
   await srv.until('done', (st) => st.bulk.status === 'done')
 })
 
-test('the limit doubles on the same day once the last ones arrived well and had 10 minutes to answer, up to 1,000', async () => {
+test('the limit doubles on the same day once the last ones arrived well and had 10 minutes to answer, up to 2,400', async () => {
   const first = await bulkServer(AUTO)
   const rows = many(3).map((phone) => ({ phone, text: 'x', status: 'waiting', jid: jid(phone) }))
   const day = { limit: 100, count: 99, delivered: 85, stops: 1, trouble: false }
@@ -507,10 +507,10 @@ test('the limit doubles on the same day once the last ones arrived well and had 
     s = await srv.state()
     assert.deepEqual([s.bulk.leftToday, s.bulk.proof], [0, null], 'then it is done for today')
   }
-  for (const limit of [1000, 2500]) { // 2,500 was allowed in 1.12 and 1.13
-    srv = await go({ limit, count: 999, delivered: 950 })
+  for (const limit of [2400, 2500]) { // 2,500 was allowed in 1.12 and 1.13
+    srv = await go({ limit, count: 2399, delivered: 2300 })
     forward(660); await pause(1500)
-    assert.deepEqual([(await srv.state()).pace.perDay, fake.sent.length], [1000, 1], 'the most in a day')
+    assert.deepEqual([(await srv.state()).pace.perDay, fake.sent.length], [2400, 1], 'the most in a day')
   }
 })
 
@@ -528,38 +528,12 @@ test('of the people who wrote, whoever wrote last gets it first; a list saved by
   assert.equal((await old.api('/api/bulk/check', { phones: [A, B, C], message: 'x' })).body.fresh, 1)
 })
 
-// ---------- the night ----------
-
-test('nothing goes out from 11:30 pm to 6 am: it stops at 11:30, says when it carries on, and does so by itself', async () => {
-  const clock = (h, m) => { const d = new Date(Date.now()); if (d.getHours() * 60 + d.getMinutes() >= h * 60 + m) d.setDate(d.getDate() + 1); d.setHours(h, m, 0, 0); skew += d - Date.now() }
-  clock(23, 28)
-  const srv = await bulkServer({ BULK_GAP_SECONDS: '60', BULK_PER_DAY: '200', BULK_QUIET_HOURS: '' })
-  await srv.start(list([A, B, C]))
-  await srv.until('the first', (st) => st.bulk.sent === 1)
-  clock(23, 30)
-  await pause(1500)
-  let s = await srv.state()
-  assert.deepEqual([fake.sent.length, s.bulk.status, s.bulk.leftToday, s.bulk.night], [1, 'running', 0, true])
-  const wakes = new Date(s.bulk.resumesAt)
-  assert.deepEqual([wakes.getHours(), wakes.getMinutes(), wakes.getDate() !== new Date(Date.now()).getDate()], [6, 0, true])
-  assert.equal((await srv.api('/api/test', { message: 'x' })).code, 200, 'a test to his own number may go')
-  clock(5, 58)
-  await pause(1500)
-  s = await srv.state()
-  assert.deepEqual([fake.sent.length, new Date(s.bulk.resumesAt).getDate()], [2, new Date(Date.now()).getDate()], 'only the test went; today at 6')
-  clock(6, 0)
-  s = await srv.until('the second', (st) => st.bulk.sent === 2)
-  assert.equal(s.bulk.night, false)
-})
-
-test("today's limit and the night together: it carries on when both are over", async () => {
-  const d = new Date(Date.now()); d.setDate(d.getDate() + 1); d.setHours(12, 0, 0, 0); skew += d - Date.now()
-  const srv = await bulkServer({ BULK_GAP_SECONDS: '0', BULK_PER_DAY: '1', BULK_QUIET_HOURS: '' })
+test('it sends at night too: the owner had the pause from 11:30 pm to 6 am taken out', async () => {
+  const d = new Date(Date.now()); d.setDate(d.getDate() + 1); d.setHours(3, 0, 0, 0); skew += d - Date.now()
+  const srv = await bulkServer()
   await srv.start(list([A, B]))
-  await srv.until('the limit', (st) => st.bulk.resumesAt)
-  forward(12 * 3600) // midnight
-  const { resumesAt } = (await srv.state()).bulk
-  assert.equal(new Date(resumesAt).getHours(), 12, 'not at 6, as the limit lasts until noon')
+  await srv.until('done', (st) => st.bulk.status === 'done')
+  assert.equal(fake.sent.length, 2)
 })
 
 // ---------- edge cases ----------
@@ -713,12 +687,13 @@ test('after a restriction it starts again at 50 a day, 50 more after a good day,
 
   const first = await bulkServer(AUTO)
   const slowUntil = Date.now() + 5 * DAY * 1000
+  const notes = [{ at: 1, what: 'Restricted the number' }]
   const good = { limit: 50, count: 50, delivered: 48, stops: 0, trouble: false, slowUntil }
-  const next = await onDay(first, { ...good, since: YESTERDAY() }, [{ phone: A, text: 'x', status: 'sent', at: 1 }])
+  const next = await onDay(first, { ...good, since: YESTERDAY() }, [{ phone: A, text: 'x', status: 'sent', at: 1 }], { notes })
   const { pace } = await next.state()
   assert.deepEqual([pace.perDay, pace.slowUntil], [100, slowUntil])
   const row = { phone: B, text: 'x', status: 'waiting', jid: jid(B) }
-  const same = await onDay(first, { ...good, since: Date.now() - 1000 }, [row], { known: [B], lastAt: 0 })
+  const same = await onDay(first, { ...good, since: Date.now() - 1000 }, [row], { known: [B], lastAt: 0, notes })
   forward(660); await pause(1500)
   assert.deepEqual([(await same.state()).pace.perDay, fake.sent.length], [50, 0], 'it does not double within the day')
 })
@@ -747,7 +722,7 @@ test('at the first warning from WhatsApp it stops, once for each warning', async
 })
 
 test('when WhatsApp logs the app out it starts slowly after the next login; when he does it himself it does not', async () => {
-  for (const [how, want] of [['his own', 250], ['by WhatsApp', 50], ['a ban', 50]]) {
+  for (const [how, want] of [['his own', 2400], ['by WhatsApp', 50], ['a ban', 50]]) {
     const srv = await bulkServer(AUTO)
     if (how === 'his own') await srv.api('/api/unlink', {})
     else srv.sock.close(how === 'a ban' ? 403 : 401, { message: 'Stream Errored', data: { attrs: { type: 'device_removed' } } })
@@ -760,10 +735,10 @@ test('when WhatsApp logs the app out it starts slowly after the next login; when
   }
 })
 
-test('1,000 a day is for everyone together, and new people keep their small limit with a number he sets himself', async () => {
+test('2,400 a day is for everyone together, and new people keep their small limit with a number he sets himself', async () => {
   const first = await bulkServer(AUTO)
   const rows = [A, B].map((phone) => ({ phone, text: 'x', status: 'waiting', jid: jid(phone) }))
-  let srv = await onDay(first, { since: Date.now() - 1000, limit: 1000, freshLimit: 50, count: 999, fresh: 10, delivered: 950 }, rows, { known: [A], lastAt: 0 })
+  let srv = await onDay(first, { since: Date.now() - 1000, limit: 2400, freshLimit: 50, count: 2399, fresh: 10, delivered: 2300 }, rows, { known: [A], lastAt: 0 })
   await srv.until('the last one', (st) => st.bulk.sent === 1)
   forward(43); await pause(1500)
   assert.deepEqual(fake.sent.map((m) => m.jid), [jid(A)])
@@ -839,7 +814,7 @@ test('the same photo added again is known as the same one, also with other words
   assert.equal(await send([A, B, C], 'eid photo', ''), 400, 'nobody is left')
 })
 
-test('the update from an earlier version knows who got the last send, and starts slowly', async () => {
+test('the update from an earlier version knows who got the last send, and has the full limit', async () => {
   const first = await bulkServer(AUTO)
   const { body: media } = await upload(first, Buffer.from('eid photo'), 'image/jpeg', 'p.jpg')
   await first.api('/api/bulk/start', { phones: [A], media: { id: media.id }, agreed: true })
@@ -848,7 +823,7 @@ test('the update from an earlier version knows who got the last send, and starts
   const file = join(first.dir, 'data', 'bulk.json')
   const { notes, ...old } = JSON.parse(await readFile(file, 'utf8'))
   delete old.bulk.media.hash
-  Object.assign(old.day, { limit: 2500, since: YESTERDAY(), count: 600, delivered: 580 })
+  Object.assign(old.day, { limit: 2500, since: YESTERDAY(), count: 600, delivered: 580, trouble: true })
   old.bulk.rows.push({ phone: B, text: '', status: 'sending' }, { phone: C, text: '', status: 'waiting' })
   old.bulk.status = 'paused'
   await writeFile(file, JSON.stringify(old))
@@ -857,5 +832,10 @@ test('the update from an earlier version knows who got the last send, and starts
   const { body: same } = await upload(srv, Buffer.from('eid photo'), 'image/jpeg', 'p.jpg')
   const { body } = await srv.api('/api/bulk/check', { phones: [A, B, C], media: { id: same.id }, skipSent: true })
   assert.deepEqual([body.total, body.sentBefore], [1, 2], 'B may have got it, so not twice')
-  assert.equal((await srv.state()).pace.perDay, 50)
+  assert.equal((await srv.state()).pace.perDay, 2400)
+  // 1.14 to 1.17 started slowly after an update, also when WhatsApp had done nothing
+  const slow = { limit: 50, count: 10, since: Date.now() - 1000, slowUntil: Date.now() + 1e8 }
+  for (const [notes, want] of [[[], 2400], [[{ at: 1, what: 'Restricted the number' }], 50]]) {
+    assert.equal((await (await onDay(srv, slow, [{ phone: A, text: 'x', status: 'sent', at: 1 }], { notes })).state()).pace.perDay, want)
+  }
 })

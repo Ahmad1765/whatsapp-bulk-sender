@@ -222,7 +222,7 @@ function viewHome() {
   <main class="stack">
     ${!people.length ? `<a class="card task" href="#import">${icon('people')}<span class="grow"><b>Load your contacts</b><span class="you">So you can choose who gets your messages</span></span>${icon('chev')}</a>` : ''}
     ${b ? `<a class="card" href="#${sending() ? 'sending' : 'results'}">
-      <span class="spread muted small"><span>${sending() ? (b.status === 'paused' ? 'Paused' : doneToday() ? (b.night ? 'Stopped for the night' : 'Done for today') : 'Sending now') : 'Last send'} · ${esc(fmtTime(b.createdAt))}</span>${icon('chev')}</span>
+      <span class="spread muted small"><span>${sending() ? (b.status === 'paused' ? 'Paused' : doneToday() ? 'Done for today' : 'Sending now') : 'Last send'} · ${esc(fmtTime(b.createdAt))}</span>${icon('chev')}</span>
       <b>${bulkTitle(b)}</b>
       ${splitBar(b)}
       <span class="nums">${(sending()
@@ -365,7 +365,7 @@ function viewReview() {
     <section class="card kv">
       <div><span>To</span><span>${nPeople(c.total)}</span></div>
       ${draft.again ? '' : left('Already got it', c.sentBefore)}${left('Rows with a problem', c.badCount)}${left('Duplicates', c.duplicates)}${left('Replied STOP', c.optedOut)}
-      <div><span>How</span><span>One every ${waits(S.pace.gap)}, ${S.pace.auto ? 'people who wrote to you first' : `up to ${fmtNum(S.pace.perDay)} a day`}${S.pace.quiet ? `, none from ${esc(S.pace.quiet)}` : ''}</span></div>
+      <div><span>How</span><span>One every ${waits(S.pace.gap)}, ${S.pace.auto ? 'people who wrote to you first' : `up to ${fmtNum(S.pace.perDay)} a day`}</span></div>
       ${c.fresh ? `<div><span>Never wrote to you</span><span>${fmtNum(c.fresh)}, ${S.pace.slowUntil ? `not before ${fmtDay(S.pace.slowUntil)}` : `${fmtNum(S.pace.freshPerDay)} a day`}</span></div>` : ''}
       ${c.total ? `<div><span>Takes</span><span>about ${takes(c.total, c.fresh)}</span></div>` : ''}
       <div class="warn">${icon('info')}<span>${c.fresh > 50 ? `${fmtNum(c.fresh)} of these people never wrote to this number. Starting that many new chats is what gets numbers restricted, so they go slowly. Faster and safer: share wa.me/${esc(String(S.wa.me || '').split('@')[0])} where they see it, such as your shop or page. Whoever writes to you moves to the front.` : `WhatsApp doesn't allow bulk messages, and can ban ${esc(fmtPhone(S.wa.me) || 'your number')} for them.`}</span></div>
@@ -390,12 +390,11 @@ function viewSending() {
   const CELLS = Math.min(20, b.total)
   const at = Math.min(CELLS - 1, Math.floor(done / b.total * CELLS))
   const today = doneToday()
-  const night = today && b.night
-  const wait = !running ? '' : !linked() ? 'Waiting for WhatsApp to reconnect' : night ? `No messages from ${esc(S.pace.quiet || 'night to morning')}. It carries on by itself ${fmtWhen(b.resumesAt)}.` : today ? `Today's limit is reached, so it stopped. It carries on by itself ${fmtWhen(b.resumesAt)}.` : ''
+  const wait = !running ? '' : !linked() ? 'Waiting for WhatsApp to reconnect' : today ? `Today's limit is reached, so it stopped. It carries on by itself ${fmtWhen(b.resumesAt)}.` : ''
   const checking = running && b.checking > 0
   const proof = running && linked() && b.proof
   const now = b.recent.findIndex((r) => r.status === 'waiting' || r.status === 'sending')
-  return `<header class="top"><div><h1>${!running ? 'Paused' : night ? 'Stopped for the night' : today ? 'Done for today' : proof ? 'Waiting for results' : checking ? 'Checking numbers' : 'Sending'}</h1><span class="sub">${bulkTitle(b)}</span></div><a class="btn-text" href="#home">Hide</a></header>
+  return `<header class="top"><div><h1>${!running ? 'Paused' : today ? 'Done for today' : proof ? 'Waiting for results' : checking ? 'Checking numbers' : 'Sending'}</h1><span class="sub">${bulkTitle(b)}</span></div><a class="btn-text" href="#home">Hide</a></header>
   <main class="stack">
     <section class="card">
       <span class="spread"><span><span class="big">${fmtNum(done)}</span> <span class="muted">of ${fmtNum(b.total)}</span></span><span class="muted small">about ${takes(b.left, b.leftFresh)} left</span></span>
@@ -450,9 +449,8 @@ function viewSettings() {
     <b class="muted small">Sending</b>
     <section class="card">
       <div class="field"><b class="small">Speed</b>${segments('auto', 'Speed', [[true, 'Automatic'], [false, 'Set it myself']], p.auto)}</div>
-      ${p.quiet ? `<p class="small">No messages from ${esc(p.quiet)}.</p>` : ''}
       ${p.slowUntil ? `<p class="small"><b>Starting slowly</b> until ${fmtDay(p.slowUntil)}, which makes a new restriction less likely: ${fmtNum(p.perDay)} a day, ${fmtNum(p.step)} more after each good, full day, and only people who wrote to you before.</p>` : p.auto ? `<p class="small">Today: up to ${fmtNum(p.perDay)} people who wrote to you before, and ${fmtNum(p.freshPerDay)} who never did. One every ${waits(p.gap)}, so about ${fmtNum(3600 / p.gap)} an hour.</p>
-      <p class="muted small">When the messages arrive well, the first limit doubles during the day. The most in a day, for everyone together, is ${fmtNum(p.most)}. The one for new people grows each good day, up to ${fmtNum(p.freshMost)}. After a bad day both halve. Starting many new chats is what WhatsApp restricts, so new people go slowly.</p>` : ''}
+      <p class="muted small">The most in a day, for everyone together, is ${fmtNum(p.most)}. The limit for new people grows each good day, up to ${fmtNum(p.freshMost)}. After a bad day both halve, and they grow back when messages arrive well. Starting many new chats is what WhatsApp restricts, so new people go slowly.</p>` : ''}
       ${p.auto ? '' : `
       <div class="field"><b class="small">Wait between people</b>${segments('gap', 'Wait between people', p.gaps.map((g) => [g, g < 60 ? g + ' sec' : g / 60 + ' min']), p.gap)}</div>
       <div class="field"><b class="small">Most messages a day</b>${segments('perDay', 'Most messages a day', p.perDays.map((n) => [n, n]), p.chosen)}</div>

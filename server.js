@@ -35,13 +35,11 @@ const GAPS = [36, 60, 120] // the middle of each wait, see newWait(). 36 seconds
 const PER_DAY = [50, 100, 200, 500, 1000]
 // People who never wrote to the account have their own small limit: WhatsApp restricts numbers that start many new
 // chats, and others report it after 15 to 50 a day. People who wrote before are not new chats.
-const AUTO = { gap: GAPS[0], known: { first: 250, least: 50, most: 1000 }, fresh: { first: 20, least: 10, most: 50 } } // known.most: for everyone together
+const AUTO = { gap: GAPS[0], known: { first: 2400, least: 50, most: 2400 }, fresh: { first: 20, least: 10, most: 50 } } // known.most: for everyone together, 100 an hour day and night
 // After WhatsApp restricts, warns or logs out the number: this long nobody new, and the limit grows by 50 a day only
 const SLOW_FOR = 7 * DAY
 const ANSWER_TIME = 10 * MINUTE // between one step of the limit and the next, so STOPs and refusals can come in
 const PROOF_TIME = 2 * 60 * MINUTE // how long it waits, awake, for enough of them to arrive
-// No messages at night, by this phone's clock: people who are woken up report the number
-const QUIET = process.env.BULK_QUIET_HOURS === 'off' ? null : { from: 23 * 60 + 30, to: 6 * 60, text: '11:30 pm to 6 am' } // in minutes
 const BULK_MAX_ROWS = 10000
 const CHECK_AT_ONCE = 50 // numbers in one question to WhatsApp whether they exist, one question every CHECK_GAP
 const CHECK_GAP = 3000
@@ -599,8 +597,8 @@ async function loadBulk() {
     if (bulk?.media && !bulk.media.hash) { // up to 1.13
       try { bulk.media.hash = createHash('sha256').update(await readFile(join(MEDIA_DIR, bulk.media.id))).digest('hex') } catch (e) { console.error('last photo or file not read', e.message) }
     }
-    // Up to 1.13 a restriction was not kept, and 2,500 a day got a number restricted: so the update starts slowly
-    if (!saved.notes) slowDown(AUTO.known.least)
+    // Up to 1.17 an update started slowly. The owner wants the full limit from the first day, unless WhatsApp did something (notes).
+    if (!notes.length && (!saved.notes || bulkDay.slowUntil)) Object.assign(bulkDay, { limit: AUTO.known.first, slowUntil: 0, trouble: false })
   } catch (e) {
     console.error('Could not read data/bulk.json, starting fresh:', e.message)
   }
@@ -761,16 +759,6 @@ function leftNow() {
 }
 const bulkLeftToday = () => leftNow().known
 
-// The first moment from `time` on that is not at night
-function daytime(time) {
-  const d = new Date(time)
-  const minute = d.getHours() * 60 + d.getMinutes()
-  if (!QUIET || (minute >= QUIET.to && minute < QUIET.from)) return time
-  if (minute >= QUIET.from) d.setDate(d.getDate() + 1)
-  return d.setHours(0, QUIET.to, 0, 0)
-}
-const isNight = () => daytime(Date.now()) > Date.now()
-
 // The next person who can still get it today: first someone who wrote to him, also if that was a minute ago, then new people
 function nextRow(b) {
   const left = leftNow()
@@ -864,8 +852,7 @@ function publicBulk() {
   const next = bulk.rows.find(r => r.status === 'sending') || nextRow(bulk)
   const latest = bulk.rows.filter(r => !['waiting', 'sending', 'invalid'].includes(r.status)).sort((a, b) => (a.at || 0) - (b.at || 0)).slice(-6)
   const checking = bulk.rows.filter(r => r.status === 'waiting' && !r.jid).length
-  const night = isNight()
-  const proof = next || night ? null : proofNeeded(bulk)
+  const proof = next ? null : proofNeeded(bulk)
   const onlyNew = !bulk.rows.some(r => r.status === 'waiting' && known.has(r.phone))
   const limitEnds = !next && count('waiting') && bulkDay.since ? Math.max(bulkDay.since + DAY, onlyNew ? bulkDay.slowUntil : 0) : 0
   return {
@@ -873,9 +860,9 @@ function publicBulk() {
     text: bulk.rows[0].text.slice(0, 200), media: bulk.media && { kind: bulk.media.kind, name: bulk.media.name }, delivered: bulk.rows.filter(r => r.ack === 'delivered').length, read: bulk.rows.filter(r => r.ack === 'read').length,
     recent: [...latest, ...(next && !checking ? [next] : [])].map(({ phone, status }) => ({ phone, status })),
     sent: count('sent'), failed: count('failed'), invalid: count('invalid'), checking, left: count('waiting', 'sending'), leftFresh: bulk.rows.filter(r => r.status === 'waiting' && !known.has(r.phone)).length,
-    leftToday: checking || ((next || proof) && !night) ? 1 : 0, // 1: the phone has to stay awake
-    proof, night,
-    resumesAt: !checking && count('waiting') && (night || limitEnds) ? daytime(Math.max(Date.now(), limitEnds)) : null, // it is night, or today's limit is used up
+    leftToday: checking || next || proof ? 1 : 0, // 1: the phone has to stay awake
+    proof,
+    resumesAt: !checking && limitEnds ? Math.max(Date.now(), limitEnds) : null, // today's limit is used up
     problems: bulk.rows.filter(r => r.error).slice(0, 100).map(({ phone, error }) => ({ phone, error }))
   }
 }
@@ -909,7 +896,6 @@ async function bulkTick() {
   const unchecked = b.rows.filter(r => r.status === 'waiting' && !r.jid)
   const passed = (since) => Math.abs(Date.now() - since) // the phone's clock can be set back
   if (unchecked.length ? passed(checkedAt) < CHECK_GAP : passed(bulkLastAt) < paceNow().gap * 1000 * waitFactor) return
-  if (!unchecked.length && isNight()) return
   if (b.rows.some(r => r.status === 'waiting' && known.has(r.phone))) growLimit()
   if (!unchecked.length && b.rows.some(x => x.status === 'waiting') && !nextRow(b)) { // today's limit
     bulkDay.since ||= Date.now()
@@ -1121,7 +1107,7 @@ function publicState() {
     wa: { connection: wa.connection, me: wa.me, phone: wa.phone, linking: wa.linking, finishing: wa.finishing, pairingCode: wa.pairingCode, qr: wa.qr, error: wa.error },
     contacts: { count: contacts.size, rev: contactsRev },
     lockUntil: lockUntil > Date.now() ? lockUntil : null,
-    pace: { ...paceNow(), auto: pace.auto, chosen: pace.perDay, slowUntil: isSlow() ? bulkDay.slowUntil : null, step: AUTO.known.least, most: AUTO.known.most, freshPerDay: bulkDay.freshLimit, freshMost: AUTO.fresh.most, quiet: QUIET?.text, leftFresh: Math.min(leftNow().fresh, 1e6), gaps: GAPS, perDays: PER_DAY, leftToday: bulkLeftToday() },
+    pace: { ...paceNow(), auto: pace.auto, chosen: pace.perDay, slowUntil: isSlow() ? bulkDay.slowUntil : null, step: AUTO.known.least, most: AUTO.known.most, freshPerDay: bulkDay.freshLimit, freshMost: AUTO.fresh.most, leftFresh: Math.min(leftNow().fresh, 1e6), gaps: GAPS, perDays: PER_DAY, leftToday: bulkLeftToday() },
     stopped: optOuts.size,
     notes: notes.slice(-3),
     bulk: publicBulk()

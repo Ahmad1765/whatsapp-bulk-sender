@@ -55,7 +55,6 @@ export async function startServer ({ copyFrom, loggedIn, creds = { account: {} }
   const port = nextPort++
   const socketsBefore = fake.sockets.length
   process.env.PORT = String(port)
-  process.env.BULK_QUIET_HOURS = env.BULK_QUIET_HOURS ?? 'off' // the tests also run at night
   fake.pairing = null
   fake.send = null
   fake.notOnWhatsApp = []

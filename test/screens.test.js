@@ -249,7 +249,7 @@ test('while sending: progress, pause, resume, stop with two taps; settings; log 
   await link(page, 'Back').click()
   await link(page, 'Settings').click()
   await button(page, 'Automatic').click()
-  await see(page, 'Today: up to 250 people who wrote to you before, and 20 who never did')
+  await see(page, 'Today: up to 2,400 people who wrote to you before, and 20 who never did')
   await see(page, 'One every 30 to 42 seconds, so about 100 an hour')
   await shot(page, '12-automatic')
   await button(page, 'Set it myself').click()
@@ -525,7 +525,7 @@ test("when today's limit is reached the screen says it stopped and when it carri
   await page.done()
 })
 
-test('5,000 people who wrote take about 5 days; while it waits for results the screen says what for', async () => {
+test('5,000 people who wrote take about 3 days; while it waits for results the screen says what for', async () => {
   const srv = await linkedServer({ env: { BULK_GAP_SECONDS: '', BULK_PER_DAY: '' }, contacts: PEOPLE })
   const page = await phone(srv, '?key=testkey')
   await see(page, 'WhatsApp linked')
@@ -535,12 +535,12 @@ test('5,000 people who wrote take about 5 days; while it waits for results the s
     await page.goto(`http://127.0.0.1:${srv.port}/#sending`)
   }
   await show({})
-  await see(page, 'about 5 days if it goes well left')
+  await see(page, 'about 3 days if it goes well left')
   await page.unroute('**/api/state')
-  await show({ sent: 300, left: 4700, leftToday: 0, night: true, resumesAt: new Date(2027, 0, 1, 9).getTime() })
-  await page.getByRole('heading', { name: 'Stopped for the night' }).waitFor()
+  await show({ sent: 300, left: 4700, leftToday: 0, resumesAt: new Date(2027, 0, 1, 9).getTime() })
+  await page.getByRole('heading', { name: 'Done for today' }).waitFor()
   await see(page, 'carries on by itself Friday')
-  await shot(page, '18-night')
+  await shot(page, '18-today')
   await page.unroute('**/api/state')
   await show({ sent: 100, delivered: 70, left: 4900, resumesAt: Date.now() + 8e7, proof: { arrived: 70, needed: 80 } })
   await page.getByRole('heading', { name: 'Waiting for results' }).waitFor()

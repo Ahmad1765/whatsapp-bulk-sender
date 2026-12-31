@@ -1,6 +1,6 @@
 {
   "name": "whatsapp-bulk-sender",
-  "version": "1.16.0",
+  "version": "1.18.0",
   "private": true,
   "type": "module",
   "description": "Sends a WhatsApp message to many people, one by one, from the phone's own contacts or a CSV",
